@@ -292,8 +292,9 @@ int64_t fs_pipe(uint64_t out, int flags) {
     pipe_t *pipe = kzalloc(sizeof *pipe);
     pipe->data = kmalloc(PIPE_SIZE);
     inode_t *inode = kzalloc(sizeof *inode);  // not in the tree: it exists while the pipe is open
+    static uint64_t next_pipe = 1ULL << 40;  // each pipe is a different "file" to anyone comparing them
     inode->mode = S_IFIFO | 0600;
-    inode->ino = 1;
+    inode->ino = next_pipe++;
     int64_t fd[2];
     for (int end = 0; end < 2; end++) {
         fd[end] = open_inode(inode, end | (flags & (O_CLOEXEC | O_NONBLOCK)), 0);

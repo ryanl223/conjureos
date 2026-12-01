@@ -111,6 +111,7 @@ typedef struct process {
     uint64_t saved_blocked;  // the mask to return to after sigsuspend
     bool in_sigsuspend;
     uint64_t clear_child_tid;
+    uint64_t alarm_at, alarm_every;  // on a process's leader: when SIGALRM is next due, and how often after (0: not set)
 } process_t;
 
 extern process_t *current;  // the thread whose system call or fault is being handled
@@ -148,6 +149,9 @@ uint64_t process_memory_size(const process_t *p);      // bytes of address space
 int64_t process_clone(struct user_regs *r, uint64_t flags, uint64_t stack, uint64_t parent_tid, uint64_t child_tid, uint64_t tls);
 int64_t process_exec(struct user_regs *r, uint64_t path, uint64_t argv, uint64_t envp);
 int64_t process_wait(int64_t pid, uint64_t status, int options);
+// The timer that sends SIGALRM: when it should first go off and how often
+// after that, in microseconds (0 and 0 to cancel). Returns what was left.
+uint64_t process_set_alarm(uint64_t first_us, uint64_t every_us, uint64_t *was_every);
 bool process_range_ok(const process_t *p, uint64_t start, uint64_t len, bool write);
 
 // Memory calls. Each returns an address or a negative errno.

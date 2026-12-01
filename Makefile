@@ -121,7 +121,8 @@ endif
 # The root filesystem image: dynamically linked programs from the build
 # machine, with the shared libraries they need, at the paths they have here.
 # By default that is the C library (for the dynamically linked test
-# programs) and, if installed, Python with its standard library. Add more
+# programs) and, if installed, bash, less and Python with its standard library.
+# With Claude Code comes git, which it uses constantly. Add more
 # programs with ROOT_PROGRAMS="/usr/bin/foo /usr/bin/bar", whole directories
 # with ROOT_TREES="/usr/share/foo", and files under another name with
 # ROOT_MAPS="/some/where/tool=/usr/bin/tool".
@@ -130,14 +131,18 @@ DYN_PROGS     := $(addsuffix -dyn,$(filter-out tiny,$(USER_PROGS)))
 HOST_PYTHON   := $(shell command -v python3 2>/dev/null)
 PYTHON_STDLIB := $(if $(HOST_PYTHON),$(shell python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))'))
 ROOT_PROGRAMS ?=
+HOST_BASH     := $(wildcard /usr/bin/bash /usr/bin/less)
+HOST_GIT      := $(if $(CLAUDE_CODE),$(wildcard /usr/bin/git))
+GIT_TREES     := $(if $(HOST_GIT),$(wildcard /usr/lib/git-core /usr/share/git-core))
 ROOT_TREES    ?=
 ROOT_MAPS     ?=
 ROOT_ARGS     := $(foreach p,$(DYN_PROGS),--map $(BUILD)/user/$(p)=/usr/bin/$(p)) $(foreach m,$(ROOT_MAPS) $(CLAUDE_MAP),--map $(m)) \
-    $(foreach p,$(HOST_PYTHON) $(ROOT_PROGRAMS),--program $(p)) \
-    $(if $(PYTHON_STDLIB),--tree $(PYTHON_STDLIB)) $(foreach t,$(ROOT_TREES),--tree $(t)) \
+    $(foreach p,$(HOST_BASH) $(HOST_PYTHON) $(HOST_GIT) $(ROOT_PROGRAMS),--program $(p)) \
+    $(if $(PYTHON_STDLIB),--tree $(PYTHON_STDLIB)) $(foreach t,$(GIT_TREES) $(ROOT_TREES),--tree $(t)) \
     $(foreach t,test idlelib tkinter turtledemo ensurepip pydoc_data,--exclude '$(PYTHON_STDLIB)/$(t)') \
     --exclude '*/config-3*' --exclude '*/_tkinter*' \
-    $(foreach t,v/vt100 l/linux x/xterm x/xterm-256color,--file /usr/share/terminfo/$(t) --file /lib/terminfo/$(t))
+    $(foreach t,v/vt100 l/linux x/xterm x/xterm-256color,--file /usr/share/terminfo/$(t) --file /lib/terminfo/$(t)) \
+    --file /usr/bin/pager
 ESP_SCRIPTS += $(ROOT_IMAGE)
 BOOT_FILES  += root.img
 

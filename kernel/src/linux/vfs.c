@@ -517,6 +517,13 @@ void vfs_init(void) {
             vfs_set_link("/usr/lib/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt");
     }
 
+    // bash, if the root filesystem image brought one, where scripts expect it.
+    {
+        inode_t *found;
+        if (vfs_lookup(root, "/usr/bin/bash", true, &found) == 0 && vfs_lookup(root, "/bin/bash", false, &found) != 0)
+            vfs_set_link("/bin/bash", "/usr/bin/bash");
+    }
+
     // busybox is many commands in one program, chosen by the name it is run
     // under; give each its name.
     if (vfs_find(vfs_find(root, "bin"), "busybox")) {

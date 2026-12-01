@@ -62,11 +62,13 @@ What works today:
 - Node.js 22 runs when added to the root filesystem image: its prompt,
   the file system, child processes, worker threads, and HTTP servers and
   clients.
-- Claude Code (a 400 MB program built on the Bun runtime) starts when
-  added to the image: `--version`, `--help`, and the interactive first-run
-  screens up to the choice of how to sign in, with colour, the keyboard and
-  its connectivity check working, and its settings kept across reboots.
-  Signing in and holding a session have not been tried yet.
+- Claude Code (a 400 MB program built on the Bun runtime) runs when added
+  to the image: it signs in, holds a conversation and reads files, in
+  colour, and its settings and sign-in are kept across reboots. Its shell
+  tool needs `bash`, which the image now includes along with `git`; that
+  tool has not been tried again since.
+- `bash` 5.3 (scripts, job control, completion and history), `less`, and
+  with Claude Code `git`, come from the build machine if it has them.
 - Dynamic linking: programs that use shared libraries are started through
   the real Linux dynamic linker, with the libraries coming from a root
   filesystem image made from the build machine's files. Files are mapped
@@ -233,8 +235,8 @@ Dynamically linked programs come from the root filesystem image, which
 [`tools/mkroot.py`](tools/mkroot.py) builds out of files on the build
 machine: each program, the shared libraries `ldd` says it needs, and
 anything else it is told to include, at the same paths they have there. By
-default that is the C library and, if `python3` is installed, Python and its
-standard library:
+default that is the C library and, where installed, `bash`, `less` and
+Python with its standard library:
 
 ```python
 >>> conjure.exec('python3')                      # CPython's own prompt
@@ -345,8 +347,8 @@ ConjureOS itself:
 5. ~~A fuller terminal (colour, cursor movement, a Unicode font) and storage
    that survives a reboot.~~ Done, with storage so far only on the virtual
    machine's disk.
-6. Claude Code. It starts, its first-run screens work and its settings
-   last; signing in and a real session come next.
+6. Claude Code. It signs in and holds a conversation; next is getting all
+   of its tools working, starting with the shell.
 
 Alongside it:
 

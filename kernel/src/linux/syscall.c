@@ -51,6 +51,7 @@ enum {
     SYS_timerfd_settime = 286, SYS_timerfd_gettime = 287, SYS_eventfd2 = 290, SYS_epoll_create1 = 291,
     SYS_close_range = 436, SYS_epoll_pwait2 = 441, SYS_capget = 125, SYS_membarrier = 324, SYS_mlock = 149,
     SYS_inotify_init = 253, SYS_inotify_add_watch = 254, SYS_inotify_rm_watch = 255, SYS_inotify_init1 = 294,
+    SYS_getitimer = 36, SYS_alarm = 37, SYS_setitimer = 38,
     SYS_sync = 162, SYS_syncfs = 306,
     SYS_fadvise64 = 221, SYS_copy_file_range = 326,
     SYS_preadv = 295, SYS_pwritev = 296, SYS_preadv2 = 327, SYS_pwritev2 = 328,
@@ -387,6 +388,31 @@ void syscall_dispatch(struct user_regs *r) {
     case SYS_kill: ret = signal_kill((int64_t)(int)a, (int)b); break;
     case SYS_tkill: ret = signal_kill_thread((int)a, (int)b); break;
     case SYS_tgkill: ret = signal_kill_thread((int)b, (int)c); break;
+    // The timer that sends SIGALRM. Of the three kinds only the real-time
+    // one (0) runs; the two that count CPU time are accepted and never fire.
+    case SYS_alarm: ret = (int64_t)((process_set_alarm(a * 1000000, 0, NULL) + 999999) / 1000000); break;
+    case SYS_setitimer: case SYS_getitimer: {
+        bool setting = r->rax == SYS_setitimer;
+        uint64_t out = setting ? c : b, every = 0, left = 0;
+        if ((setting && b && !user_ok(b, 32)) || (out && !user_ok(out, 32))) { ret = -EFAULT; break; }
+        if (a == 0) {
+            if (setting && b) {
+                const int64_t *v = (const int64_t *)b;  // the interval, then the time to the first, each seconds and microseconds
+                left = process_set_alarm((uint64_t)(v[2] * 1000000 + v[3]), (uint64_t)(v[0] * 1000000 + v[1]), &every);
+            } else {
+                process_t *leader = process_find(current->tgid);
+                uint64_t now = time_us();
+                left = leader->alarm_at > now ? leader->alarm_at - now : 0;
+                every = leader->alarm_every;
+            }
+        }
+        if (out) {
+            int64_t v[4] = {(int64_t)(every / 1000000), (int64_t)(every % 1000000), (int64_t)(left / 1000000), (int64_t)(left % 1000000)};
+            memcpy((void *)out, v, sizeof v);
+        }
+        ret = 0;
+        break;
+    }
     case SYS_pause:  // until a signal handler has run; the mask stays as it is
         if (!current->in_sigsuspend) {
             current->saved_blocked = current->blocked;

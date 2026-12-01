@@ -736,6 +736,7 @@ int64_t process_clone(struct user_regs *r, uint64_t flags, uint64_t stack, uint6
     child->vfork_done = child->restarting = child->in_sigsuspend = false;
     child->timeout_at = 0;
     child->clear_child_tid = 0;
+    if (!(flags & CLONE_THREAD)) child->alarm_at = child->alarm_every = 0;  // timers are not inherited
     child->regs = *r;
     child->regs.rax = 0;  // the new one sees the call return 0
     if (stack) child->regs.rsp = stack;
@@ -952,6 +953,26 @@ int64_t process_wait(int64_t pid, uint64_t status, int options) {
     return -ERESTARTSYS;
 }
 
+// ---- alarms ----
+
+uint64_t process_set_alarm(uint64_t first_us, uint64_t every_us, uint64_t *was_every) {
+    process_t *leader = process_find(current->tgid);
+    uint64_t now = time_us(), left = leader->alarm_at > now ? leader->alarm_at - now : leader->alarm_at ? 1 : 0;
+    if (was_every) *was_every = leader->alarm_every;
+    leader->alarm_at = first_us ? now + first_us : 0;
+    leader->alarm_every = first_us ? every_us : 0;
+    return left;
+}
+
+static void check_alarms(void) {
+    uint64_t now = time_us();
+    for (process_t *p = processes; p; p = p->next) {
+        if (!p->alarm_at || now < p->alarm_at || p->pid != p->tgid) continue;
+        p->alarm_at = p->alarm_every ? now + p->alarm_every : 0;
+        signal_send(p, 14);  // SIGALRM
+    }
+}
+
 // ---- the scheduler ----
 
 static bool has_children(const process_t *p, bool zombie_only) {
@@ -1004,6 +1025,7 @@ static process_t *pick(void) {
 void timer_interrupt(struct user_regs *r) {
     apic_end_of_interrupt();
     process_poll();
+    check_alarms();
     // Step aside if anyone else can run, or a signal is waiting for this one.
     bool yield = signal_deliverable(current);
     for (process_t *p = processes; p && !yield; p = p->next)
@@ -1025,6 +1047,7 @@ static int schedule_until_exit(void) {
             tty_poll();
         }
         if (reap_needed) reap();
+        check_alarms();
         if (initial->state == PROC_ZOMBIE) return initial->exit_status;
         process_t *p = pick();
         if (!p) {
@@ -1064,8 +1087,12 @@ void linux_init(void) {
 }
 
 int linux_run(const char *name, int argc, const char *const argv[]) {
-    static const char *const env[] = {"PATH=/bin:/usr/bin", "HOME=/root",   "USER=root",    "PS1=\\w # ",
-                                      "TERM=xterm-256color", "COLORTERM=truecolor", "LANG=C.UTF-8"};
+    // The environment programs start with. SHELL names bash if there is
+    // one: some programs insist on it.
+    static const char *env[] = {"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/root",  "USER=root",    "LOGNAME=root",
+                                "TERM=xterm-256color", "COLORTERM=truecolor", "LANG=C.UTF-8", "SHELL=/bin/sh"};
+    inode_t *bash;
+    env[sizeof env / sizeof env[0] - 1] = vfs_lookup(vfs_root(), "/bin/bash", true, &bash) == 0 ? "SHELL=/bin/bash" : "SHELL=/bin/sh";
     static char real_path[4096];
     if (processes) return -EBUSY;
     char **args = kzalloc((size_t)(argc + 1) * sizeof(char *));
