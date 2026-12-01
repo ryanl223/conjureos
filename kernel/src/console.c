@@ -19,6 +19,12 @@ static void emit(const char *s) {
 }
 
 // Queues the characters a key produces; false if it produces none.
+static bool escape_key;
+
+void console_escape_key(bool on) {
+    escape_key = on;
+}
+
 static bool translate(uint8_t key, uint8_t mods) {
     char one[2] = {0, 0};
     switch (key) {
@@ -29,22 +35,30 @@ static bool translate(uint8_t key, uint8_t mods) {
     case KEY_HOME:      emit("\x1b[H"); return true;
     case KEY_END:       emit("\x1b[F"); return true;
     case KEY_DELETE:    emit("\x1b[3~"); return true;
+    case 0x49:          emit("\x1b[2~"); return true;  // Insert
+    case 0x4b:          emit("\x1b[5~"); return true;  // Page Up
+    case 0x4e:          emit("\x1b[6~"); return true;  // Page Down
     case KEY_ENTER:     one[0] = '\r'; break;
     case KEY_BACKSPACE: one[0] = 127; break;
-    case KEY_ESC:       return false;  // a lone escape would only confuse line editing
+    case KEY_ESC:
+        if (!escape_key) return false;  // a lone escape would only confuse the Python prompt's line editing
+        one[0] = 27;
+        break;
     default:
-        if ((mods & MOD_CTRL) && key >= KEY_A && key <= KEY_Z) one[0] = key - KEY_A + 1;
-        else one[0] = input_ascii(key, mods);
+        one[0] = input_ascii(key, mods);
+        if (mods & MOD_CTRL) {
+            if (key >= KEY_A && key <= KEY_Z) one[0] = key - KEY_A + 1;
+            else if (one[0] >= '[' && one[0] <= '_') one[0] &= 0x1f;  // Ctrl-[ is Escape, Ctrl-\ quits, and so on
+        }
     }
     if (!one[0]) return false;
     emit(one);
     return true;
 }
 
-int console_getc(void) {
+int console_trygetc(void) {
     for (;;) {
         if (next < npending) return (unsigned char)pending[next++];
-        poll_devices();
         key_event_t ev;
         if (input_pop(&ev)) {
             if (!ev.pressed) {
@@ -56,12 +70,20 @@ int console_getc(void) {
             }
             continue;
         }
-        if (repeat_key) {
-            if (!input_key_down(repeat_key)) repeat_key = 0;
-            else if (time_us() >= repeat_at && translate(repeat_key, repeat_mods)) repeat_at = time_us() + REPEAT_EVERY_US;
-            else cpu_pause();
+        if (repeat_key && !input_key_down(repeat_key)) repeat_key = 0;
+        if (repeat_key && time_us() >= repeat_at && translate(repeat_key, repeat_mods)) {
+            repeat_at = time_us() + REPEAT_EVERY_US;
             continue;
         }
+        return -1;
+    }
+}
+
+int console_getc(void) {
+    for (;;) {
+        poll_devices();
+        int c = console_trygetc();
+        if (c >= 0) return c;
         cpu_pause();
     }
 }

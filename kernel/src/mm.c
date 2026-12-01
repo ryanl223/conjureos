@@ -157,6 +157,11 @@ uint64_t vm_unmap(uint64_t space, uint64_t virt) {
     return phys;
 }
 
+uint64_t vm_entry(uint64_t space, uint64_t virt) {
+    uint64_t *entry = find_entry(space, virt, false, 0);
+    return entry ? *entry : 0;
+}
+
 void vm_reprotect(uint64_t space, uint64_t virt, uint64_t flags) {
     uint64_t *entry = find_entry(space, virt, false, 0);
     if (!entry || !(*entry & PTE_PRESENT)) return;

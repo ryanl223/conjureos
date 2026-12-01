@@ -5,8 +5,15 @@
 // File descriptors and the file system calls of the running Linux process.
 // Every call returns a result or a negative errno, as the system call does.
 
-void fs_process_start(void);  // descriptors 0-2 on the terminal, working directory /
-void fs_process_end(void);    // closes whatever the process left open
+struct process;
+void fs_files_init(struct process *p);   // descriptors 0-2 on the terminal, working directory /
+void fs_files_fork(struct process *parent, struct process *child);
+void fs_files_exec(struct process *p);   // closes what is marked close-on-exec
+void fs_files_close(struct process *p);  // closes everything
+
+int64_t fs_pipe(uint64_t out, int flags);
+bool fs_pipe_ready(void *pipe, bool write);  // would a read or write on it get anywhere now?
+int fs_poll_events(uint64_t fd);             // POLLIN, POLLOUT, ... as they stand now
 
 int64_t fs_open(int64_t dirfd, uint64_t path, int flags, uint32_t mode);
 int64_t fs_close(uint64_t fd);
@@ -43,7 +50,8 @@ int64_t fs_umask(uint32_t mask);
 // For mmap: the regular file behind a descriptor, or NULL.
 inode_t *fs_regular_file(uint64_t fd);
 
-// For starting a program: finds it by path, or by name in /bin and /usr/bin.
-// On success the inode is held (release it when done) and real_path (4096
-// bytes) names the file itself, with any symbolic links resolved.
-int fs_find_program(const char *name, inode_t **out, char *real_path);
+// For starting a program: finds it by path (relative ones from dir) or, if
+// search is set and the name has no slash, in /bin and /usr/bin. On success
+// the inode is held (release it when done) and real_path (4096 bytes) names
+// the file itself, with any symbolic links resolved.
+int fs_find_program(const char *name, inode_t *dir, bool search, inode_t **out, char *real_path);

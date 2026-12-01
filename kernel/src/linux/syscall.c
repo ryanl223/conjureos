@@ -4,16 +4,15 @@
 #include "linux/errno.h"
 #include "linux/fs.h"
 #include "linux/process.h"
-#include "poll.h"
+#include "mm.h"
 #include "rtc.h"
 #include "time.h"
 
 // The Linux x86-64 system calls implemented so far. Numbers and argument
 // layouts are Linux's; anything not listed returns ENOSYS and is logged once,
 // which is how the next thing to implement gets found. The file calls are in
-// fs.c and the memory calls in process.c.
+// fs.c, the memory and process calls in process.c, signals in signal.c.
 
-#define USER_TOP 0x0000800000000000ULL
 #define AT_FDCWD (-100)
 #define AT_REMOVEDIR 0x200
 #define AT_SYMLINK_NOFOLLOW 0x100
@@ -37,6 +36,14 @@ enum {
     SYS_fchmodat = 268, SYS_faccessat = 269, SYS_set_robust_list = 273, SYS_utimensat = 280, SYS_dup3 = 292,
     SYS_prlimit64 = 302, SYS_renameat2 = 316, SYS_getrandom = 318, SYS_statx = 332, SYS_rseq = 334,
     SYS_faccessat2 = 439,
+    SYS_poll = 7, SYS_rt_sigreturn = 15, SYS_pipe = 22, SYS_select = 23, SYS_pause = 34, SYS_clone = 56,
+    SYS_fork = 57, SYS_vfork = 58, SYS_execve = 59, SYS_wait4 = 61, SYS_kill = 62, SYS_getrusage = 98,
+    SYS_sysinfo = 99, SYS_times = 100, SYS_setuid = 105, SYS_setgid = 106, SYS_setreuid = 113,
+    SYS_setregid = 114, SYS_getgroups = 115, SYS_setgroups = 116, SYS_setresuid = 117, SYS_getresuid = 118,
+    SYS_setresgid = 119, SYS_getresgid = 120, SYS_getsid = 124, SYS_rt_sigpending = 127,
+    SYS_rt_sigsuspend = 130, SYS_getpriority = 140, SYS_setpriority = 141, SYS_tkill = 200, SYS_futex = 202,
+    SYS_sched_getaffinity = 204, SYS_clock_nanosleep = 230, SYS_tgkill = 234, SYS_pselect6 = 270,
+    SYS_ppoll = 271, SYS_pipe2 = 293, SYS_clone3 = 435, SYS_mremap = 25,
 };
 
 static bool user_ok(uint64_t ptr, uint64_t len) {
@@ -52,15 +59,86 @@ static int64_t sys_clock_gettime(uint64_t clock, uint64_t out) {
     return 0;
 }
 
+// For the calls that wait by looking again: parks the process until its next
+// turn, or reports that the time it was willing to wait (negative: for ever)
+// has run out.
+static int64_t wait_or_time_out(int64_t timeout_us) {
+    uint64_t now = time_us();
+    if (timeout_us >= 0) {
+        if (!current->timeout_at) current->timeout_at = now + (uint64_t)timeout_us;
+        else if (now >= current->timeout_at) {
+            current->timeout_at = 0;
+            return 0;
+        }
+    }
+    process_block(WAIT_RETRY, NULL);
+    return -ERESTARTSYS;
+}
+
+// A struct timespec (or timeval, with a different unit) as microseconds.
+static int64_t user_time(uint64_t ptr, int64_t unit_per_us_divisor, int64_t multiplier) {
+    const int64_t *t = (const int64_t *)ptr;
+    return t[0] * 1000000 + t[1] * multiplier / unit_per_us_divisor;
+}
+
+static int64_t sys_poll(uint64_t fds, uint64_t count, int64_t timeout_us) {
+    struct pollfd { int fd; short events, revents; } *list = (struct pollfd *)fds;
+    if (count > MAX_FDS) return -EINVAL;
+    if (count && !user_ok(fds, count * sizeof *list)) return -EFAULT;
+    int ready = 0;
+    for (uint64_t i = 0; i < count; i++) {
+        list[i].revents = 0;
+        if (list[i].fd < 0) continue;
+        list[i].revents = (short)(fs_poll_events((uint64_t)list[i].fd) & (list[i].events | 0x38));  // errors always reported
+        if (list[i].revents) ready++;
+    }
+    if (ready || timeout_us == 0) {
+        current->timeout_at = 0;
+        return ready;
+    }
+    return wait_or_time_out(timeout_us);
+}
+
+static int64_t sys_select(uint64_t count, uint64_t sets[3], int64_t timeout_us) {
+    static const int wanted[3] = {0x19, 0x0c, 0};  // readable (or closed, or broken); writable; nothing is ever "exceptional"
+    uint8_t result[3][MAX_FDS / 8];
+    if (count > 1024) return -EINVAL;
+    uint64_t bytes = (count + 7) / 8;
+    for (int s = 0; s < 3; s++)
+        if (sets[s] && !user_ok(sets[s], bytes)) return -EFAULT;
+    memset(result, 0, sizeof result);
+    int ready = 0;
+    for (uint64_t fd = 0; fd < count; fd++)
+        for (int s = 0; s < 3; s++) {
+            if (!sets[s] || !(((const uint8_t *)sets[s])[fd / 8] & (1 << (fd % 8)))) continue;
+            int events = fd < MAX_FDS ? fs_poll_events(fd) : 0x20;
+            if (events & 0x20) return -EBADF;
+            if (events & wanted[s]) {
+                result[s][fd / 8] |= (uint8_t)(1 << (fd % 8));
+                ready++;
+            }
+        }
+    if (!ready && timeout_us != 0) return wait_or_time_out(timeout_us);
+    current->timeout_at = 0;
+    for (int s = 0; s < 3; s++)
+        if (sets[s]) {
+            memset((void *)sets[s], 0, bytes);
+            memcpy((void *)sets[s], result[s], bytes < sizeof result[s] ? bytes : sizeof result[s]);
+        }
+    return ready;
+}
+
 static void unimplemented(const struct user_regs *r) {
     static uint64_t seen[8];
     if (r->rax < 512) {
         if (seen[r->rax / 64] & (1ULL << (r->rax % 64))) return;
         seen[r->rax / 64] |= 1ULL << (r->rax % 64);
     }
-    kprintf("linux: %s: system call %lu is not implemented (arguments 0x%lx, 0x%lx, 0x%lx)\n", linux_name(),
+    kprintf("linux: %s: system call %lu is not implemented (arguments 0x%lx, 0x%lx, 0x%lx)\n", current->name,
             r->rax, r->rdi, r->rsi, r->rdx);
 }
+
+_Noreturn void user_leave(int status);  // arch/usermode.S
 
 void syscall_dispatch(struct user_regs *r) {
     // Drivers are polled, so a busy program has to give them a turn here.
@@ -68,8 +146,10 @@ void syscall_dispatch(struct user_regs *r) {
     uint64_t now = time_us();
     if (now >= next_poll) {
         next_poll = now + 2000;
-        poll_devices();
+        process_poll();
     }
+    current->restarting = false;
+    bool yield = false;
 
     uint64_t a = r->rdi, b = r->rsi, c = r->rdx, d = r->r10, e = r->r8, f = r->r9;
     int64_t ret;
@@ -131,13 +211,95 @@ void syscall_dispatch(struct user_regs *r) {
     // Memory.
     case SYS_mmap: ret = linux_mmap(a, b, (int)c, (int)d, (int64_t)(int)e, f); break;
     case SYS_munmap: ret = linux_munmap(a, b); break;
+    case SYS_mremap: ret = linux_mremap(a, b, c, (int)d); break;
     case SYS_mprotect: ret = linux_mprotect(a, b, (int)c); break;
     case SYS_brk: ret = linux_brk(a); break;
     case SYS_madvise: ret = 0; break;
 
-    // The process itself. There is only one, and it is everyone's ancestor.
+    // Processes.
+    // After a fork the child goes first: it is usually about to become
+    // another program, and its parent usually expects that to have happened.
+    case SYS_fork:
+        ret = process_fork(r, 0, 0, 0);
+        yield = ret > 0;
+        break;
+    case SYS_vfork: ret = process_fork(r, 0x4100, 0, 0); break;  // CLONE_VM | CLONE_VFORK
+    case SYS_clone:
+        ret = process_fork(r, a, b, d);
+        yield = ret > 0;
+        break;
+    case SYS_clone3: ret = -ENOSYS; break;  // the C library falls back to clone
+    case SYS_execve: ret = process_exec(r, a, b, c); break;
+    case SYS_wait4:
+        if (d && user_ok(d, 144)) memset((void *)d, 0, 144);  // resource usage: none recorded
+        ret = process_wait((int64_t)(int)a, b, (int)c);
+        break;
+    case SYS_exit: case SYS_exit_group: process_exit((int)(a & 0xff) << 8);
+    case SYS_getpid: case SYS_gettid: ret = current->pid; break;
+    case SYS_getppid: ret = current->ppid; break;
+    case SYS_getpgrp: ret = current->pgid; break;
+    case SYS_getpgid: case SYS_getsid: {
+        process_t *p = a ? process_find((int)a) : current;
+        ret = !p ? -ESRCH : r->rax == SYS_getsid ? p->sid : p->pgid;
+        break;
+    }
+    case SYS_setpgid: {
+        process_t *p = a ? process_find((int)a) : current;
+        if (!p || (p != current && p->ppid != current->pid)) { ret = -ESRCH; break; }
+        p->pgid = b ? (int)b : p->pid;
+        ret = 0;
+        break;
+    }
+    case SYS_setsid: ret = current->sid = current->pgid = current->pid; break;
+    case SYS_set_tid_address:
+        current->clear_child_tid = a;
+        ret = current->pid;
+        break;
+    case SYS_sched_yield:
+        yield = true;
+        ret = 0;
+        break;
+
+    // Pipes, and waiting for descriptors to have something.
+    case SYS_pipe: ret = fs_pipe(a, 0); break;
+    case SYS_pipe2: ret = fs_pipe(a, (int)b); break;
+    case SYS_poll: ret = sys_poll(a, b, (int)c < 0 ? -1 : (int64_t)(int)c * 1000); break;
+    case SYS_ppoll:
+        if (c && !user_ok(c, 16)) { ret = -EFAULT; break; }
+        ret = sys_poll(a, b, c ? user_time(c, 1000, 1) : -1);
+        break;
+    case SYS_select: case SYS_pselect6: {
+        if (e && !user_ok(e, 16)) { ret = -EFAULT; break; }
+        uint64_t sets[3] = {b, c, d};
+        ret = sys_select(a, sets, !e ? -1 : r->rax == SYS_select ? user_time(e, 1, 1) : user_time(e, 1000, 1));
+        break;
+    }
+
+    // Signals.
+    case SYS_rt_sigaction: ret = signal_action((int)a, b, c); break;
+    case SYS_rt_sigprocmask: ret = signal_mask((int)a, b, c); break;
+    case SYS_rt_sigpending: ret = signal_pending(a); break;
+    case SYS_rt_sigsuspend: ret = signal_suspend(a); break;
+    case SYS_rt_sigreturn: ret = signal_return(r); break;
+    case SYS_kill: ret = signal_kill((int64_t)(int)a, (int)b); break;
+    case SYS_tkill: ret = signal_kill((int64_t)(int)a, (int)b); break;
+    case SYS_tgkill: ret = signal_kill((int64_t)(int)b, (int)c); break;
+    case SYS_pause:  // until a signal handler has run; the mask stays as it is
+        if (!current->in_sigsuspend) {
+            current->saved_blocked = current->blocked;
+            current->in_sigsuspend = true;
+        }
+        process_block(WAIT_SIGNAL, NULL);
+        ret = -ERESTARTSYS;
+        break;
+
+    // The rest of what a process can ask about itself. There is one user.
     case SYS_arch_prctl:
-        if (a == 0x1002) { wrmsr(MSR_FS_BASE, b); ret = 0; }  // ARCH_SET_FS: thread-local storage
+        if (a == 0x1002) {  // ARCH_SET_FS: thread-local storage
+            current->fs_base = b;
+            wrmsr(MSR_FS_BASE, b);
+            ret = 0;
+        }
         else if (a == 0x1003 && user_ok(b, 8)) { *(uint64_t *)b = rdmsr(MSR_FS_BASE); ret = 0; }
         else ret = -EINVAL;
         break;
@@ -145,27 +307,58 @@ void syscall_dispatch(struct user_regs *r) {
         if (a == 15) ret = 0;  // PR_SET_NAME: accepted and forgotten
         else if (a == 16 && user_ok(b, 16)) {  // PR_GET_NAME
             memset((void *)b, 0, 16);
-            memcpy((void *)b, linux_name(), strlen(linux_name()) < 15 ? strlen(linux_name()) : 15);
+            memcpy((void *)b, current->name, strlen(current->name) < 15 ? strlen(current->name) : 15);
             ret = 0;
         } else ret = -EINVAL;
         break;
-    case SYS_set_tid_address: case SYS_gettid: case SYS_getpid: case SYS_getpgrp: case SYS_getpgid: case SYS_setsid:
-        ret = 1;
+    case SYS_getuid: case SYS_geteuid: case SYS_getgid: case SYS_getegid: case SYS_getgroups: ret = 0; break;
+    case SYS_setuid: case SYS_setgid: case SYS_setreuid: case SYS_setregid: case SYS_setgroups:
+    case SYS_setresuid: case SYS_setresgid: case SYS_setpriority:
+    case SYS_set_robust_list: case SYS_sigaltstack:
+        ret = 0;
         break;
-    case SYS_getppid: case SYS_getuid: case SYS_geteuid: case SYS_getgid: case SYS_getegid: ret = 0; break;
-    case SYS_set_robust_list: case SYS_sigaltstack: case SYS_sched_yield: case SYS_setpgid: ret = 0; break;
+    case SYS_getresuid: case SYS_getresgid:
+        if (!user_ok(a, 4) || !user_ok(b, 4) || !user_ok(c, 4)) { ret = -EFAULT; break; }
+        *(uint32_t *)a = *(uint32_t *)b = *(uint32_t *)c = 0;
+        ret = 0;
+        break;
+    case SYS_getpriority: ret = 20; break;
     case SYS_rseq: ret = -ENOSYS; break;  // optional; the C library copes without
-
-    // Signals are not delivered yet. Registering handlers is accepted so that
-    // programs get through their start-up.
-    case SYS_rt_sigaction:
-        if (c && user_ok(c, 32)) memset((void *)c, 0, 32);
+    case SYS_futex:
+        // Without threads nobody is ever waiting, so a wake-up has nobody to wake.
+        if ((b & 0x7f) == 1) { ret = 0; break; }
+        unimplemented(r);
+        ret = -ENOSYS;
+        break;
+    case SYS_sched_getaffinity:
+        if (b < 8 || !user_ok(c, b)) { ret = -EINVAL; break; }
+        memset((void *)c, 0, b);
+        *(uint8_t *)c = 1;  // one CPU
+        ret = 8;
+        break;
+    case SYS_getrusage:
+        if (!user_ok(b, 144)) { ret = -EFAULT; break; }
+        memset((void *)b, 0, 144);
         ret = 0;
         break;
-    case SYS_rt_sigprocmask:
-        if (c && user_ok(c, 8)) memset((void *)c, 0, 8);
+    case SYS_times:
+        if (a && user_ok(a, 32)) memset((void *)a, 0, 32);
+        ret = (int64_t)(time_us() / 10000);
+        break;
+    case SYS_sysinfo: {
+        if (!user_ok(a, 112)) { ret = -EFAULT; break; }
+        uint64_t *info = (uint64_t *)a;
+        memset(info, 0, 112);
+        info[0] = time_us() / 1000000;       // uptime
+        info[4] = pmm_total_kb() * 1024;     // total and free memory
+        info[5] = pmm_free_kb() * 1024;
+        uint16_t count = 0;
+        for (process_t *p = process_first(); p; p = p->next) count++;
+        memcpy((char *)a + 80, &count, 2);   // processes
+        *(uint32_t *)((char *)a + 104) = 1;  // the unit of the sizes above, in bytes
         ret = 0;
         break;
+    }
 
     case SYS_prlimit64:
         if (d) {
@@ -208,22 +401,36 @@ void syscall_dispatch(struct user_regs *r) {
         ret = (int64_t)rtc_now();
         if (a && user_ok(a, 8)) *(int64_t *)a = ret;
         break;
-    case SYS_nanosleep: {
+    case SYS_nanosleep:
         if (!user_ok(a, 16)) { ret = -EFAULT; break; }
-        const int64_t *ts = (const int64_t *)a;
-        uint64_t end = time_us() + (uint64_t)ts[0] * 1000000 + (uint64_t)ts[1] / 1000;
-        while (time_us() < end) {
-            poll_devices();
-            cpu_pause();
-        }
+        process_sleep(time_us() + (uint64_t)user_time(a, 1000, 1));
+        ret = 0;
+        break;
+    case SYS_clock_nanosleep: {  // (clock, flags, time, remaining); flag 1: the time is a moment, not a length
+        if (!user_ok(c, 16)) { ret = -EFAULT; break; }
+        int64_t us = user_time(c, 1000, 1);
+        if (b & 1) us -= a == 0 ? (int64_t)rtc_now() * 1000000 : (int64_t)time_us();
+        if (us > 0) process_sleep(time_us() + (uint64_t)us);
         ret = 0;
         break;
     }
 
-    case SYS_exit: case SYS_exit_group: linux_exit((int)(a & 0xff));
     default:
         unimplemented(r);
         ret = -ENOSYS;
     }
-    r->rax = (uint64_t)ret;
+
+    if (ret == -ERESTARTSYS) {
+        // The call has to wait. The process is put aside with its registers
+        // set to make the same call again when whatever it waits for happens.
+        current->regs = *r;
+        current->regs.rip -= 2;  // back onto the syscall instruction; rax still holds the number
+        current->restarting = true;
+        user_leave(0);
+    }
+    if (ret != -EKEEPREGS) r->rax = (uint64_t)ret;
+    if (yield || current->state != PROC_RUNNABLE || signal_deliverable(current)) {
+        current->regs = *r;
+        user_leave(0);
+    }
 }

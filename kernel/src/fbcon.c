@@ -13,7 +13,7 @@ static char cells[MAX_ROWS][MAX_COLS];
 
 // Escape sequences: 0 in plain text, 1 after ESC, 2 inside "ESC [".
 static int esc_state;
-static unsigned esc_param;
+static unsigned esc_params[4], esc_count;
 
 static uint32_t rgb(uint8_t r, uint8_t g, uint8_t b) {
     return ((uint32_t)r << fb->red_mask_shift) | ((uint32_t)g << fb->green_mask_shift) |
@@ -64,16 +64,44 @@ static void newline(void) {
     redraw();
 }
 
+static void erase(uint32_t row, uint32_t from, uint32_t to) {
+    for (uint32_t c = from; c < to && c < cols; c++) {
+        cells[row][c] = ' ';
+        draw_cell(c, row, false);
+    }
+}
+
+// The subset of VT100 control sequences that shells, line editors and simple
+// full-screen programs rely on. Colours and anything unknown are ignored.
 static void control_sequence(char final) {
-    unsigned n = esc_param ? esc_param : 1;
+    unsigned p0 = esc_params[0], p1 = esc_params[1];
+    unsigned n = p0 ? p0 : 1;
+    if (cur_col >= cols) cur_col = cols - 1;  // a pending wrap is cancelled by any movement
     switch (final) {
-    case 'D': cur_col = cur_col > n ? cur_col - n : 0; break;
+    case 'A': cur_row = cur_row > n ? cur_row - n : 0; break;
+    case 'B': cur_row = cur_row + n < rows ? cur_row + n : rows - 1; break;
     case 'C': cur_col = cur_col + n < cols ? cur_col + n : cols - 1; break;
-    case 'K':
-        for (uint32_t c = cur_col; c < cols; c++) {
-            cells[cur_row][c] = ' ';
-            draw_cell(c, cur_row, false);
+    case 'D': cur_col = cur_col > n ? cur_col - n : 0; break;
+    case 'G': cur_col = n - 1 < cols ? n - 1 : cols - 1; break;
+    case 'H': case 'f':  // row;column, both from 1
+        cur_row = (p0 ? p0 : 1) - 1 < rows ? (p0 ? p0 : 1) - 1 : rows - 1;
+        cur_col = (p1 ? p1 : 1) - 1 < cols ? (p1 ? p1 : 1) - 1 : cols - 1;
+        break;
+    case 'J':  // erase in display: 0 to the end, 1 from the start, 2 everything
+        if (p0 == 0) {
+            erase(cur_row, cur_col, cols);
+            for (uint32_t r = cur_row + 1; r < rows; r++) erase(r, 0, cols);
+        } else if (p0 == 1) {
+            for (uint32_t r = 0; r < cur_row; r++) erase(r, 0, cols);
+            erase(cur_row, 0, cur_col + 1);
+        } else {
+            for (uint32_t r = 0; r < rows; r++) erase(r, 0, cols);
         }
+        break;
+    case 'K':  // erase in line, the same three ways
+        if (p0 == 0) erase(cur_row, cur_col, cols);
+        else if (p0 == 1) erase(cur_row, 0, cur_col + 1);
+        else erase(cur_row, 0, cols);
         break;
     }
 }
@@ -81,14 +109,19 @@ static void control_sequence(char final) {
 static void put(char c) {
     if (esc_state == 1) {
         esc_state = c == '[' ? 2 : 0;
-        esc_param = 0;
+        memset(esc_params, 0, sizeof esc_params);
+        esc_count = 0;
         return;
     }
     if (esc_state == 2) {
-        if (c >= '0' && c <= '9') { esc_param = esc_param * 10 + (c - '0'); return; }
-        if (c == ';') { esc_param = 0; return; }
+        if (c >= '0' && c <= '9') {
+            if (esc_count < 4) esc_params[esc_count] = esc_params[esc_count] * 10 + (unsigned)(c - '0');
+            return;
+        }
+        if (c == ';') { esc_count++; return; }
+        if (c == '?' || c == '>' || c == '=') return;  // private-mode marker: the sequence is skipped anyway
         esc_state = 0;
-        control_sequence(c);
+        if (c >= 0x40) control_sequence(c);
         return;
     }
     switch (c) {

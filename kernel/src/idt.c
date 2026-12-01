@@ -1,4 +1,5 @@
 #include "idt.h"
+#include "arch/apic.h"
 #include "io.h"
 #include "lib.h"
 #include "linux/process.h"
@@ -14,7 +15,10 @@ struct interrupt_frame {
     uint64_t rip, cs, rflags, rsp, ss;
 };
 
-static struct idt_entry idt[32];
+static struct idt_entry idt[256];
+
+void timer_entry(void);              // arch/usermode.S
+void ignored_interrupt_entry(void);
 
 static const char *const names[32] = {
     "divide error", "debug", "NMI", "breakpoint", "overflow", "bound range", "invalid opcode",
@@ -67,6 +71,8 @@ void idt_init(void) {
     void *const handlers[] = {exc0, exc1, exc2, exc3, exc4, exc5, exc6, exc7, exc8, exc9, exc10,
                               exc11, exc12, exc13, exc14, exc15, exc16, exc17, exc18, exc19, exc20, exc21};
     for (unsigned i = 0; i < sizeof handlers / sizeof handlers[0]; i++) set_gate(i, handlers[i], cs);
+    for (unsigned i = 32; i < 256; i++) set_gate(i, ignored_interrupt_entry, cs);
+    set_gate(VECTOR_TIMER, timer_entry, cs);
 
     struct { uint16_t limit; uint64_t base; } __attribute__((packed)) idtr = {sizeof idt - 1, (uint64_t)idt};
     __asm__ volatile("lidt %0" : : "m"(idtr));

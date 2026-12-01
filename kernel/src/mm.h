@@ -33,4 +33,5 @@ void vm_destroy(uint64_t space);       // frees its lower half and every page ma
 void vm_activate(uint64_t space);
 void vm_map(uint64_t space, uint64_t virt, uint64_t phys, uint64_t flags);
 uint64_t vm_unmap(uint64_t space, uint64_t virt);  // returns the page that was there, or 0
+uint64_t vm_entry(uint64_t space, uint64_t virt);  // the page table entry, or 0 if there is none
 void vm_reprotect(uint64_t space, uint64_t virt, uint64_t flags);  // no effect if nothing is mapped

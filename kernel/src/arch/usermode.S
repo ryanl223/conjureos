@@ -58,6 +58,23 @@ syscall_entry:
     POP_REGS
     iretq
 
+# The timer interrupt. Interrupts are only ever enabled in user mode, so
+# this always arrives from there, on the stack named in the TSS, with the
+# CPU having pushed what iretq needs: the frame is the same as a system
+# call's.
+    .global timer_entry
+timer_entry:
+    PUSH_REGS
+    movq %rsp, %rdi
+    call timer_interrupt                # void timer_interrupt(struct user_regs *)
+    POP_REGS
+    iretq
+
+# Any other interrupt: nothing is expected, so it is ignored.
+    .global ignored_interrupt_entry
+ignored_interrupt_entry:
+    iretq
+
 # int user_enter(const struct user_regs *regs)
 # Starts running user code with the given registers. It returns only when
 # user_leave() is called, with the value passed to that.

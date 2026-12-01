@@ -10,6 +10,7 @@ aim of running Claude Code itself.
 
 ![The Python prompt on ConjureOS](docs/prompt.png)
 ![Ember, the first game, running on ConjureOS](docs/ember.png)
+![A Linux shell running on ConjureOS](docs/shell.png)
 
 ## Status
 
@@ -40,10 +41,13 @@ What works today:
 - A Claude client in Python: chat at the prompt, ask for a program, and run
   what it wrote with `/run`.
 - Linux programs: statically linked x86-64 Linux executables run unmodified
-  in user mode, one at a time, with their own address space and the Linux
-  system-call interface. A static glibc test program and busybox commands
-  (`ls`, `cat`, `cp`, `mv`, `rm`, `mkdir`, `find`, `grep`, `wc`, `stat`,
-  `df`, `md5sum`, `date`, `cal`, ...) work.
+  in user mode, each in its own address space, through the Linux system-call
+  interface. Several run at once: a timer interrupt and a scheduler share the
+  CPU among them, and `fork`, `exec`, `wait`, pipes and signals work.
+- A Linux shell: busybox's `sh` runs interactively, with pipelines,
+  redirection, scripts (including `#!` lines), background jobs, Ctrl-C,
+  command-line editing with history, and full-screen programs such as `vi`
+  and `less`. Around a hundred busybox commands are available by name.
 - A filesystem in memory, with the usual `/bin`, `/dev`, `/etc`, `/proc`
   and `/tmp`, shared by Linux programs and the Python prompt (`open()` works
   as in Python). The files from the boot volume appear under `/boot`.
@@ -52,11 +56,14 @@ What works today:
 Known gaps:
 
 - The kernel's own shell (Python) and drivers still run in kernel mode, and
-  drivers poll instead of using interrupts.
-- Linux compatibility is at an early stage: no second process (`fork`), so
-  no pipes and no shell command lines with more than one command; no
-  threads, signals, dynamic linking or sockets yet. A Linux program that
-  never makes a system call cannot be interrupted.
+  drivers poll instead of using interrupts. The one interrupt in use is the
+  timer that shares the CPU among Linux programs.
+- Linux compatibility is still partial: no threads, dynamic linking or
+  sockets yet. Stopping a job with Ctrl-Z is not implemented, `ps` and `top`
+  show nothing because `/proc` has no entries for individual processes, and
+  a bad pointer passed to a system call ends the program instead of returning
+  an error. Linux programs run only while `conjure.exec` is waiting: when
+  the program it started exits, any others left behind are ended too.
 - No sound and no storage: the filesystem lives in memory, so anything
   written to it is gone at power-off.
 - The only network card supported is the emulated one. There is no driver yet
@@ -110,6 +117,7 @@ At the `>>>` prompt:
 >>> conjure.ember()        # the built-in game, written in C
 >>> conjure.run('claude')  # chat with Claude (needs an API key, see below)
 >>> conjure.exec('ls', '-l', '/')   # run a Linux program; returns its exit status
+>>> conjure.exec('sh')              # a Linux shell; "exit" comes back here
 >>> open('/tmp/note', 'w').write('hi')  # files, as in Python
 ```
 
@@ -140,14 +148,28 @@ is passed along with your next message, so "fix it" is enough. The model
 ### Linux programs
 
 `conjure.exec(name, *arguments)` runs a statically linked Linux executable
-with the console as its terminal, and returns its exit status. The name is a
-path, or a command to look for in `/bin`. Ctrl-C at its input ends it.
+with the console as its terminal, and returns its exit status once it (and
+anything it started) has finished. The name is a path, or a command to look
+for in `/bin`. Ctrl-C interrupts whatever is running in the foreground.
 
 ```python
 >>> conjure.exec('hello', 'ask')
 >>> conjure.exec('ls', '-l', '/bin')
->>> conjure.exec('cp', '/boot/py/rain.py', '/home/mine.py')
->>> conjure.exec('grep', '-n', 'flip', '/home/mine.py')
+>>> conjure.exec('sh', '-c', 'ls /bin | sort | head -3')
+>>> conjure.exec('sh')
+```
+
+The last of these is an interactive shell:
+
+```
+/ # cd /tmp
+/tmp # seq 1 100 | awk '{ s += $1 } END { print s }'
+5050
+/tmp # vi notes.txt
+/tmp # sleep 30 &
+/tmp # jobs
+[1]+  Running                    sleep 30
+/tmp # exit
 ```
 
 The programs in [`user/`](user) are built by the host's compiler as ordinary
@@ -192,8 +214,8 @@ are there for anything lower-level.
 | `kernel/src/` | Boot, log, memory, PCI, timing, clock, input, console, graphics |
 | `kernel/src/usb/` | xHCI controller, hub and keyboard drivers |
 | `kernel/src/net/` | Network card driver |
-| `kernel/src/arch/` | Segments and the entry to and exit from user mode |
-| `kernel/src/linux/` | Linux compatibility: processes, the program loader, system calls, the filesystem |
+| `kernel/src/arch/` | Segments, the timer interrupt, and the entry to and exit from user mode |
+| `kernel/src/linux/` | Linux compatibility: processes and the scheduler, the program loader, system calls, signals, the terminal, the filesystem |
 | `kernel/src/game/` | Ember |
 | `user/` | Linux test programs |
 | `python/` | The MicroPython port: configuration, glue for the console, network and TLS, and the `conjure` module |
@@ -210,8 +232,8 @@ ConjureOS itself:
 1. ~~Static Linux programs, one at a time.~~ Done.
 2. ~~Files: a filesystem in memory, the file system calls, and the usual
    `/dev` and `/proc` entries programs expect.~~ Done.
-3. Processes: a timer interrupt and a scheduler, `fork`, `exec` and `wait`,
-   pipes and signals. The milestone is an interactive shell.
+3. ~~Processes: a timer interrupt and a scheduler, `fork`, `exec` and `wait`,
+   pipes and signals. The milestone is an interactive shell.~~ Done.
 4. Dynamic linking, threads, event polling and sockets. The milestones are
    Python, then Node or Bun.
 5. A fuller terminal (colour, cursor movement, a Unicode font) and storage

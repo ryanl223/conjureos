@@ -9,10 +9,11 @@
 #include "linux/process.h"
 #include "mm.h"
 
-#define USER_TOP 0x0000800000000000ULL
 #define PATH_MAX 4096
-#define MAX_FDS  256
 #define AT_FDCWD (-100)
+#define S_IFIFO  0010000
+#define PIPE_SIZE 65536
+#define SIGPIPE  13
 
 #define O_ACCMODE   3
 #define O_CREAT     0x40
@@ -28,19 +29,23 @@
 #define AT_REMOVEDIR        0x200
 #define AT_EMPTY_PATH       0x1000
 
-// An open file. Descriptors made by dup share one of these, and so share
-// its position.
-typedef struct {
+// A pipe: bytes in transit from its writers to its readers.
+typedef struct pipe {
+    uint8_t *data;
+    uint32_t head, len;
+    int readers, writers;  // open ends of each kind
+} pipe_t;
+
+// An open file. Descriptors made by dup or inherited across fork share one
+// of these, and so share its position.
+typedef struct open_file {
     inode_t *inode;
+    pipe_t *pipe;  // for the two ends of a pipe; which end is in the access mode
     uint64_t pos;
     int flags;
     int refs;
 } open_file_t;
 
-static open_file_t *fds[MAX_FDS];
-static bool close_on_exec[MAX_FDS];
-static inode_t *cwd;
-static uint32_t umask_bits = 022;
 static char path_a[PATH_MAX], path_b[PATH_MAX];  // scratch; the kernel runs one call at a time
 
 // ---- user memory ----
@@ -58,99 +63,17 @@ static int user_path(uint64_t ptr, char *buf) {
     return -ENAMETOOLONG;
 }
 
-// ---- the terminal ----
-
-static char line[512];  // input typed but not yet read by the program
-static unsigned line_len, line_pos;
-
-static int64_t tty_write(const char *buf, uint64_t len) {
-    for (uint64_t i = 0; i < len; i++) kputc(buf[i]);
-    return (int64_t)len;
-}
-
-// Line-at-a-time input with echo, as a terminal in its default mode gives:
-// Backspace edits, Enter delivers the line, Ctrl-D ends the input, Ctrl-C
-// ends the program.
-static int64_t tty_read(char *buf, uint64_t len) {
-    if (line_pos == line_len) {
-        line_len = line_pos = 0;
-        for (;;) {
-            int c = console_getc();
-            if (c == 27) {  // an arrow key or similar: skip the whole sequence
-                if (console_getc() == '[')
-                    do c = console_getc(); while (c < 0x40 || c > 0x7e);
-                continue;
-            }
-            if (c == 3) {
-                kprintf("^C\n");
-                linux_exit(128 + 2);
-            }
-            if (c == 4) {
-                if (!line_len) return 0;
-                break;
-            }
-            if (c == 127 || c == 8) {
-                if (line_len) {
-                    line_len--;
-                    kprintf("\b \b");
-                }
-                continue;
-            }
-            if (c == '\r') c = '\n';
-            if (c != '\n' && c != '\t' && (c < 32 || c > 126)) continue;
-            if (line_len == sizeof line - 1 && c != '\n') continue;
-            line[line_len++] = (char)c;
-            kputc((char)c);
-            if (c == '\n') break;
-        }
-    }
-    uint64_t n = line_len - line_pos;
-    if (n > len) n = len;
-    memcpy(buf, line + line_pos, n);
-    line_pos += n;
-    return (int64_t)n;
-}
-
-static int64_t tty_ioctl(uint64_t request, uint64_t arg) {
-    switch (request) {
-    case 0x5401: {  // TCGETS: the default cooked mode
-        if (!user_ok(arg, 36)) return -EFAULT;
-        struct { uint32_t iflag, oflag, cflag, lflag; uint8_t line, cc[19]; } t = {
-            .iflag = 0x100, .oflag = 0x5, .cflag = 0xbf, .lflag = 0x803b,
-            .cc = {3, 28, 127, 21, 4, 0, 1},  // interrupt, quit, erase, kill, end of file, time, min
-        };
-        memcpy((void *)arg, &t, 36);
-        return 0;
-    }
-    case 0x5402: case 0x5403: case 0x5404:  // TCSETS and friends: accepted, not acted on yet
-        return 0;
-    case 0x5413: {  // TIOCGWINSZ
-        if (!user_ok(arg, 8)) return -EFAULT;
-        uint16_t size[4] = {(uint16_t)fbcon_rows(), (uint16_t)fbcon_columns(), 0, 0};
-        memcpy((void *)arg, size, sizeof size);
-        return 0;
-    }
-    case 0x540f:  // TIOCGPGRP: this process is the terminal's foreground group
-        if (!user_ok(arg, 4)) return -EFAULT;
-        *(int *)arg = 1;
-        return 0;
-    case 0x5410:  // TIOCSPGRP
-        return 0;
-    }
-    return -ENOTTY;
-}
-
 // ---- descriptors ----
 
 static open_file_t *file_of(uint64_t fd) {
-    return fd < MAX_FDS ? fds[fd] : NULL;
+    return fd < MAX_FDS ? current->fds[fd] : NULL;
 }
 
 static int64_t install(open_file_t *f, uint64_t lowest, bool cloexec) {
     for (uint64_t fd = lowest; fd < MAX_FDS; fd++) {
-        if (fds[fd]) continue;
-        fds[fd] = f;
-        close_on_exec[fd] = cloexec;
+        if (current->fds[fd]) continue;
+        current->fds[fd] = f;
+        current->cloexec[fd] = cloexec;
         f->refs++;
         return (int64_t)fd;
     }
@@ -159,6 +82,14 @@ static int64_t install(open_file_t *f, uint64_t lowest, bool cloexec) {
 
 static void drop(open_file_t *f) {
     if (--f->refs) return;
+    if (f->pipe) {
+        if ((f->flags & O_ACCMODE) == 0) f->pipe->readers--;
+        else f->pipe->writers--;
+        if (!f->pipe->readers && !f->pipe->writers) {
+            kfree(f->pipe->data);
+            kfree(f->pipe);
+        }
+    }
     vfs_release(f->inode);
     kfree(f);
 }
@@ -176,30 +107,48 @@ static int64_t open_inode(inode_t *inode, int flags, uint64_t lowest) {
     return fd;
 }
 
-void fs_process_start(void) {
-    line_len = line_pos = 0;
-    umask_bits = 022;
-    cwd = vfs_root();
-    vfs_hold(cwd);
+void fs_files_init(process_t *p) {
+    process_t *saved = current;
+    current = p;  // the helpers below act on the current process
+    p->cwd = vfs_root();
+    vfs_hold(p->cwd);
     inode_t *tty;
-    if (vfs_lookup(cwd, "/dev/tty", true, &tty) == 0)
+    if (vfs_lookup(p->cwd, "/dev/tty", true, &tty) == 0)
         for (int i = 0; i < 3; i++) open_inode(tty, 2, (uint64_t)i);
+    current = saved;
 }
 
-void fs_process_end(void) {
+// The child's table is already a copy of the parent's; what it needs is its
+// own references to everything in it.
+void fs_files_fork(process_t *parent, process_t *child) {
+    (void)parent;
     for (int fd = 0; fd < MAX_FDS; fd++)
-        if (fds[fd]) {
-            drop(fds[fd]);
-            fds[fd] = NULL;
+        if (child->fds[fd]) child->fds[fd]->refs++;
+    vfs_hold(child->cwd);
+}
+
+void fs_files_exec(process_t *p) {
+    for (int fd = 0; fd < MAX_FDS; fd++)
+        if (p->fds[fd] && p->cloexec[fd]) {
+            drop(p->fds[fd]);
+            p->fds[fd] = NULL;
         }
-    vfs_release(cwd);
-    cwd = NULL;
+}
+
+void fs_files_close(process_t *p) {
+    for (int fd = 0; fd < MAX_FDS; fd++)
+        if (p->fds[fd]) {
+            drop(p->fds[fd]);
+            p->fds[fd] = NULL;
+        }
+    if (p->cwd) vfs_release(p->cwd);
+    p->cwd = NULL;
 }
 
 // Where a relative path given with this directory descriptor starts.
 static int base_dir(int64_t dirfd, const char *path, inode_t **out) {
     if (path[0] == '/' || dirfd == AT_FDCWD) {
-        *out = cwd;
+        *out = current->cwd;
         return 0;
     }
     open_file_t *f = dirfd >= 0 ? file_of((uint64_t)dirfd) : NULL;
@@ -233,7 +182,7 @@ int64_t fs_open(int64_t dirfd, uint64_t path, int flags, uint32_t mode) {
         inode_t *dir;
         char name[256];
         err = resolve_parent(dirfd, path, path_a, &dir, name);
-        if (!err) err = vfs_create(dir, name, S_IFREG | (mode & 0777 & ~umask_bits), &inode);
+        if (!err) err = vfs_create(dir, name, S_IFREG | (mode & 0777 & ~current->umask), &inode);
     } else if (!err && (flags & O_CREAT) && (flags & O_EXCL)) {
         err = -EEXIST;
     }
@@ -250,9 +199,85 @@ int64_t fs_open(int64_t dirfd, uint64_t path, int flags, uint32_t mode) {
 int64_t fs_close(uint64_t fd) {
     open_file_t *f = file_of(fd);
     if (!f) return -EBADF;
-    fds[fd] = NULL;
+    current->fds[fd] = NULL;
     drop(f);
     return 0;
+}
+
+// ---- pipes ----
+
+int64_t fs_pipe(uint64_t out, int flags) {
+    if (!user_ok(out, 8)) return -EFAULT;
+    pipe_t *pipe = kzalloc(sizeof *pipe);
+    pipe->data = kmalloc(PIPE_SIZE);
+    inode_t *inode = kzalloc(sizeof *inode);  // not in the tree: it exists while the pipe is open
+    inode->mode = S_IFIFO | 0600;
+    inode->ino = 1;
+    int64_t fd[2];
+    for (int end = 0; end < 2; end++) {
+        fd[end] = open_inode(inode, end | (flags & (O_CLOEXEC | O_NONBLOCK)), 0);
+        if (fd[end] < 0) {
+            // Closing what was opened lets go of the pipe and its inode too.
+            if (end) fs_close((uint64_t)fd[0]);
+            else { kfree(pipe->data); kfree(pipe); }
+            return -EMFILE;
+        }
+        current->fds[fd[end]]->pipe = pipe;
+        if (end) pipe->writers++;
+        else pipe->readers++;
+    }
+    int fds32[2] = {(int)fd[0], (int)fd[1]};
+    memcpy((void *)out, fds32, sizeof fds32);
+    return 0;
+}
+
+bool fs_pipe_ready(void *object, bool write) {
+    pipe_t *pipe = object;
+    return write ? (pipe->len < PIPE_SIZE || !pipe->readers) : (pipe->len > 0 || !pipe->writers);
+}
+
+static int64_t wait_for_pipe(open_file_t *f, bool write) {
+    if (f->flags & O_NONBLOCK) return -EAGAIN;
+    process_block(WAIT_PIPE, f->pipe);
+    current->wait_write = write;
+    return -ERESTARTSYS;
+}
+
+static int64_t pipe_read(open_file_t *f, uint8_t *buf, uint64_t len) {
+    pipe_t *pipe = f->pipe;
+    if (!pipe->len) return pipe->writers ? wait_for_pipe(f, false) : 0;  // empty and nobody left to write: end of file
+    uint64_t n = len < pipe->len ? len : pipe->len;
+    for (uint64_t i = 0; i < n; i++) buf[i] = pipe->data[(pipe->head + i) % PIPE_SIZE];
+    pipe->head = (pipe->head + (uint32_t)n) % PIPE_SIZE;
+    pipe->len -= (uint32_t)n;
+    return (int64_t)n;
+}
+
+static int64_t pipe_write(open_file_t *f, const uint8_t *buf, uint64_t len) {
+    pipe_t *pipe = f->pipe;
+    if (!pipe->readers) {
+        signal_send(current, SIGPIPE);
+        return -EPIPE;
+    }
+    if (pipe->len == PIPE_SIZE) return wait_for_pipe(f, true);
+    // Writes what fits now; the caller comes back with the rest.
+    uint64_t n = len < PIPE_SIZE - pipe->len ? len : PIPE_SIZE - pipe->len;
+    for (uint64_t i = 0; i < n; i++) pipe->data[(pipe->head + pipe->len + i) % PIPE_SIZE] = buf[i];
+    pipe->len += (uint32_t)n;
+    return (int64_t)n;
+}
+
+// What can be done with a descriptor right now, as poll() reports it.
+int fs_poll_events(uint64_t fd) {
+    enum { IN = 1, OUT = 4, ERR = 8, HUP = 16, NVAL = 32 };
+    open_file_t *f = file_of(fd);
+    if (!f) return NVAL;
+    if (f->pipe) {
+        if ((f->flags & O_ACCMODE) == 0) return (f->pipe->len ? IN : 0) | (f->pipe->writers ? 0 : HUP);
+        return (f->pipe->len < PIPE_SIZE ? OUT : 0) | (f->pipe->readers ? 0 : ERR);
+    }
+    if (inode_is(f->inode, S_IFCHR) && f->inode->dev == DEV_TTY) return (tty_readable() ? IN : 0) | OUT;
+    return IN | OUT;
 }
 
 static int64_t device_read(inode_t *inode, void *buf, uint64_t len) {
@@ -280,6 +305,7 @@ static int64_t read_at(open_file_t *f, uint64_t buf, uint64_t len, uint64_t *pos
     if (!len) return 0;
     if (!user_ok(buf, len)) return -EFAULT;
     if ((f->flags & O_ACCMODE) == 1) return -EBADF;
+    if (f->pipe) return pipe_read(f, (uint8_t *)buf, len);
     if (inode_is(f->inode, S_IFDIR)) return -EISDIR;
     if (inode_is(f->inode, S_IFCHR)) return device_read(f->inode, (void *)buf, len);
     int64_t n = vfs_read(f->inode, *pos, (void *)buf, len);
@@ -291,6 +317,7 @@ static int64_t write_at(open_file_t *f, uint64_t buf, uint64_t len, uint64_t *po
     if (!len) return 0;
     if (!user_ok(buf, len)) return -EFAULT;
     if ((f->flags & O_ACCMODE) == 0) return -EBADF;
+    if (f->pipe) return pipe_write(f, (const uint8_t *)buf, len);
     if (inode_is(f->inode, S_IFCHR)) return device_write(f->inode, (const void *)buf, len);
     if (f->flags & O_APPEND) *pos = f->inode->size;
     int64_t n = vfs_write(f->inode, *pos, (const void *)buf, len);
@@ -341,7 +368,7 @@ int64_t fs_vector(uint64_t fd, uint64_t iov, uint64_t count, bool write) {
 int64_t fs_lseek(uint64_t fd, int64_t offset, int whence) {
     open_file_t *f = file_of(fd);
     if (!f) return -EBADF;
-    if (inode_is(f->inode, S_IFCHR)) return -ESPIPE;
+    if (f->pipe || inode_is(f->inode, S_IFCHR)) return -ESPIPE;
     int64_t base = whence == 0 ? 0 : whence == 1 ? (int64_t)f->pos : whence == 2 ? (int64_t)f->inode->size : -1;
     if (base < 0 || base + offset < 0) return -EINVAL;
     f->pos = (uint64_t)(base + offset);
@@ -497,7 +524,7 @@ int64_t fs_mkdir(int64_t dirfd, uint64_t path, uint32_t mode) {
     inode_t *dir;
     char name[256];
     int err = resolve_parent(dirfd, path, path_a, &dir, name);
-    return err ? err : vfs_create(dir, name, S_IFDIR | (mode & 0777 & ~umask_bits), NULL);
+    return err ? err : vfs_create(dir, name, S_IFDIR | (mode & 0777 & ~current->umask), NULL);
 }
 
 int64_t fs_unlink(int64_t dirfd, uint64_t path, int flags) {
@@ -557,8 +584,8 @@ int64_t fs_ftruncate(uint64_t fd, uint64_t size) {
 static int64_t change_dir(inode_t *dir) {
     if (!inode_is(dir, S_IFDIR)) return -ENOTDIR;
     vfs_hold(dir);
-    vfs_release(cwd);
-    cwd = dir;
+    vfs_release(current->cwd);
+    current->cwd = dir;
     return 0;
 }
 
@@ -574,7 +601,7 @@ int64_t fs_fchdir(uint64_t fd) {
 }
 
 int64_t fs_getcwd(uint64_t buf, uint64_t size) {
-    int n = vfs_path(cwd, path_a, sizeof path_a);
+    int n = vfs_path(current->cwd, path_a, sizeof path_a);
     if (n < 0) return n;
     if ((uint64_t)n > size) return -ERANGE;
     if (!user_ok(buf, (uint64_t)n)) return -EFAULT;
@@ -593,9 +620,9 @@ int64_t fs_dup2(uint64_t fd, uint64_t to, bool cloexec) {
     open_file_t *f = file_of(fd);
     if (!f || to >= MAX_FDS) return -EBADF;
     if (fd == to) return (int64_t)to;
-    if (fds[to]) drop(fds[to]);
-    fds[to] = f;
-    close_on_exec[to] = cloexec;
+    if (current->fds[to]) drop(current->fds[to]);
+    current->fds[to] = f;
+    current->cloexec[to] = cloexec;
     f->refs++;
     return (int64_t)to;
 }
@@ -606,8 +633,8 @@ int64_t fs_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg) {
     switch (cmd) {
     case 0: return fs_dup(fd, arg, false);              // F_DUPFD
     case 1030: return fs_dup(fd, arg, true);            // F_DUPFD_CLOEXEC
-    case 1: return close_on_exec[fd];                   // F_GETFD
-    case 2: close_on_exec[fd] = arg & 1; return 0;      // F_SETFD
+    case 1: return current->cloexec[fd];                   // F_GETFD
+    case 2: current->cloexec[fd] = arg & 1; return 0;      // F_SETFD
     case 3: return f->flags;                            // F_GETFL
     case 4:                                             // F_SETFL: only these two can change
         f->flags = (f->flags & ~(O_APPEND | O_NONBLOCK)) | ((int)arg & (O_APPEND | O_NONBLOCK));
@@ -619,12 +646,16 @@ int64_t fs_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg) {
 int64_t fs_ioctl(uint64_t fd, uint64_t request, uint64_t arg) {
     open_file_t *f = file_of(fd);
     if (!f) return -EBADF;
+    if (request == 0x5421 && user_ok(arg, 4)) {  // FIONBIO: switch non-blocking mode
+        f->flags = (f->flags & ~O_NONBLOCK) | (*(const int *)arg ? O_NONBLOCK : 0);
+        return 0;
+    }
     return inode_is(f->inode, S_IFCHR) && f->inode->dev == DEV_TTY ? tty_ioctl(request, arg) : -ENOTTY;
 }
 
 int64_t fs_umask(uint32_t mask) {
-    uint32_t old = umask_bits;
-    umask_bits = mask & 0777;
+    uint32_t old = current->umask;
+    current->umask = mask & 0777;
     return old;
 }
 
@@ -635,13 +666,16 @@ inode_t *fs_regular_file(uint64_t fd) {
 
 // ---- finding programs ----
 
-int fs_find_program(const char *name, inode_t **out, char *real_path) {
+int fs_find_program(const char *name, inode_t *dir, bool search, inode_t **out, char *real_path) {
     static const char *const dirs[] = {"/bin/", "/usr/bin/"};
     inode_t *inode = NULL, *root = vfs_root();
     int err = -ENOENT;
-    if (strchr(name, '/')) {
-        if (strlen(name) >= PATH_MAX) return -ENAMETOOLONG;
-        memcpy(path_a, name, strlen(name) + 1);
+    if (strlen(name) >= PATH_MAX - 16) return -ENAMETOOLONG;
+    if (strchr(name, '/') || !search) {
+        // Made absolute, so that the link-following below can work on it.
+        int n = name[0] == '/' ? 0 : vfs_path(dir, path_a, sizeof path_a);
+        if (n < 0) return n;
+        ksnprintf(path_a + (n ? n - 1 : 0), sizeof path_a - (size_t)n, "%s%s", n > 2 ? "/" : "", name);
         err = vfs_lookup(root, path_a, true, &inode);
     } else {
         for (unsigned i = 0; i < 2 && err; i++) {
@@ -655,11 +689,11 @@ int fs_find_program(const char *name, inode_t **out, char *real_path) {
     // Programs ask for their own path through /proc/self/exe, and expect the
     // file itself rather than a link to it: follow links by hand to name it.
     for (int hops = 0; hops < 16; hops++) {
-        inode_t *dir, *entry;
+        inode_t *parent, *entry;
         char leaf[256];
-        if (vfs_lookup_parent(root, path_a, &dir, leaf) != 0) break;
-        entry = vfs_find(dir, leaf);
-        int n = vfs_path(dir, path_b, sizeof path_b);
+        if (vfs_lookup_parent(root, path_a, &parent, leaf) != 0) break;
+        entry = vfs_find(parent, leaf);
+        int n = vfs_path(parent, path_b, sizeof path_b);
         if (!entry || n < 0) break;
         if (!inode_is(entry, S_IFLNK)) {
             ksnprintf(real_path, PATH_MAX, "%s%s%s", path_b, n > 2 ? "/" : "", leaf);

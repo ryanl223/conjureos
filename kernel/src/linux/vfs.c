@@ -406,11 +406,17 @@ void vfs_init(void) {
             "date", "sleep", "true", "false", "test", "expr", "seq", "basename", "dirname", "du", "df", "stat",
             "chmod", "uname", "hostname", "id", "whoami", "clear", "more", "less", "vi", "hexdump", "od", "md5sum",
             "sha256sum", "cal", "which", "yes", "dd", "tar", "gzip", "gunzip", "free", "uptime", "ps", "kill",
+            "[", "[[", "base64", "bc", "chgrp", "chown", "cksum", "cmp", "comm", "diff", "ed", "fold", "install",
+            "killall", "mktemp", "nl", "nohup", "nproc", "paste", "patch", "pgrep", "pkill", "printenv",
+            "readlink", "realpath", "reset", "rev", "setsid", "sha1sum", "sha512sum", "shuf", "split", "strings",
+            "stty", "sync", "tac", "time", "timeout", "top", "tree", "truncate", "tty", "unzip", "usleep", "watch",
+            "xxd", "zcat",
         };
         for (unsigned i = 0; i < sizeof applets / sizeof applets[0]; i++) {
             char path[32];
             ksnprintf(path, sizeof path, "/bin/%s", applets[i]);
             vfs_set_link(path, "busybox");
         }
+        vfs_set_link("/usr/bin/env", "/bin/busybox");  // where scripts expect to find it
     }
 }
