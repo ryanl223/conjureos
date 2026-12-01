@@ -8,14 +8,18 @@
 enum {
     KEY_A = 0x04, KEY_Z = 0x1d, KEY_1 = 0x1e, KEY_0 = 0x27,
     KEY_ENTER = 0x28, KEY_ESC = 0x29, KEY_BACKSPACE = 0x2a, KEY_TAB = 0x2b, KEY_SPACE = 0x2c,
+    KEY_HOME = 0x4a, KEY_DELETE = 0x4c, KEY_END = 0x4d,
     KEY_RIGHT = 0x4f, KEY_LEFT = 0x50, KEY_DOWN = 0x51, KEY_UP = 0x52,
     KEY_LCTRL = 0xe0, KEY_LSHIFT = 0xe1, KEY_LALT = 0xe2, KEY_LGUI = 0xe3,
     KEY_RCTRL = 0xe4, KEY_RSHIFT = 0xe5, KEY_RALT = 0xe6, KEY_RGUI = 0xe7,
 };
 
+enum { MOD_SHIFT = 1, MOD_CTRL = 2, MOD_ALT = 4 };
+
 typedef struct {
     uint8_t key;
     bool pressed;
+    uint8_t mods;  // MOD_ bits for the modifiers held at that moment
 } key_event_t;
 
 // Called by keyboard drivers.
@@ -27,5 +31,11 @@ bool input_key_down(uint8_t key);
 // For text: the next press or release in order; false when there is none.
 bool input_pop(key_event_t *ev);
 
-// The character a key produces with the modifiers held now (US layout), or 0.
-char input_ascii(uint8_t key);
+// Forgets presses and releases not yet read (keys held stay held).
+void input_flush(void);
+
+// The modifiers held right now, as MOD_ bits.
+uint8_t input_mods(void);
+
+// The character a key produces with the given modifiers (US layout), or 0.
+char input_ascii(uint8_t key, uint8_t mods);

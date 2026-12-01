@@ -1,0 +1,8 @@
+#pragma once
+
+// Blocks until a key is typed and returns its character. Enter is '\r' and
+// Backspace is 127, as on a serial terminal; arrows, Home, End and Delete
+// arrive as VT100 escape sequences, one byte per call; Ctrl with a letter
+// gives the control code. Keys held down repeat. Devices are kept serviced
+// while waiting.
+int console_getc(void);

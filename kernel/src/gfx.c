@@ -25,6 +25,10 @@ bool gfx_init(struct limine_framebuffer *f) {
     return true;
 }
 
+bool gfx_ready(void) {
+    return fb != NULL;
+}
+
 unsigned gfx_scale(void) {
     return scale;
 }

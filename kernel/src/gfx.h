@@ -11,6 +11,8 @@
 // False if the screen cannot be used (no framebuffer, or an unusual format).
 bool gfx_init(struct limine_framebuffer *fb);
 
+bool gfx_ready(void);  // gfx_init() has succeeded
+
 // Blanks the whole screen; call when taking it over from the text console.
 void gfx_begin(void);
 

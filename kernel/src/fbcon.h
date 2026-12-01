@@ -2,8 +2,10 @@
 #include <limine.h>
 #include <stdbool.h>
 
-// Text console drawn on the boot framebuffer. fbcon_putc does nothing until
-// fbcon_init has been given a usable framebuffer.
+// Text console drawn on the boot framebuffer, with a block cursor. Besides
+// plain text it understands what a line editor needs: backspace moves left,
+// ESC [ n D and ESC [ n C move the cursor, ESC [ K erases to the end of the
+// line. fbcon_putc does nothing until fbcon_init has a usable framebuffer.
 void fbcon_init(struct limine_framebuffer *fb);
 void fbcon_putc(char c);
 
