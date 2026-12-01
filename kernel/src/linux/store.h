@@ -17,6 +17,8 @@
 void store_init(void);    // finds the disk and restores what it holds
 bool store_active(void);
 void store_flush(void);   // writes out what has not been written yet
+uint64_t store_used_kib(void);  // how much of the disk the log takes up
+uint64_t store_size_kib(void);  // and how much it may
 
 // Called by the filesystem as changes are made. Each is ignored unless it
 // concerns something kept on the disk.

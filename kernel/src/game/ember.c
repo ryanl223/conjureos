@@ -1,4 +1,5 @@
 #include "game/ember.h"
+#include "linux/process.h"
 #include "frame.h"
 #include "gfx.h"
 #include "input.h"
@@ -302,5 +303,6 @@ void ember_run(void) {
         gfx_present();
         present_us = time_us() - t0;
         frame_wait();
+        linux_step();  // Linux programs on the other consoles carry on meanwhile
     }
 }

@@ -106,6 +106,12 @@ QEMU_FLAGS := -M q35,i8042=off -enable-kvm -cpu host -m $(QEMU_MEMORY) \
 ESP_SCRIPTS := $(SCRIPTS:python/scripts/%=$(ESP)/boot/py/%) $(ESP)/boot/py/ca-certificates.crt
 BOOT_FILES  := $(addprefix py/,$(notdir $(SCRIPTS))) py/ca-certificates.crt
 
+# Programs of the system's own, such as the start screen, run by the
+# CPython in the root filesystem image.
+APPS        := $(wildcard apps/*.py)
+ESP_SCRIPTS += $(APPS:apps/%=$(ESP)/boot/apps/%)
+BOOT_FILES  += $(APPS)
+
 # Linux test programs: built here as ordinary static Linux executables by the
 # host's compiler, and run unmodified by ConjureOS (conjure.exec('hello')).
 USER_PROGS  := $(patsubst user/%.c,%,$(wildcard user/*.c))
@@ -140,13 +146,23 @@ HOST_GIT      := $(if $(CLAUDE_CODE),$(wildcard /usr/bin/git))
 GIT_TREES     := $(if $(HOST_GIT),$(wildcard /usr/lib/git-core /usr/share/git-core))
 ROOT_TREES    ?=
 ROOT_MAPS     ?=
+# The time zone that programs and the clock in the status line go by: the
+# build machine's, unless one is named, as in TIME_ZONE=Europe/Lisbon or
+# TIME_ZONE=UTC.
+TIME_ZONE     ?=
+ZONE_FILE     := $(realpath $(if $(TIME_ZONE),/usr/share/zoneinfo/$(TIME_ZONE),/etc/localtime))
+ifeq ($(TIME_ZONE)$(ZONE_FILE),$(TIME_ZONE))
+ifneq ($(TIME_ZONE),)
+$(error TIME_ZONE=$(TIME_ZONE): there is no /usr/share/zoneinfo/$(TIME_ZONE) on this machine)
+endif
+endif
 ROOT_ARGS     := $(foreach p,$(DYN_PROGS),--map $(BUILD)/user/$(p)=/usr/bin/$(p)) $(foreach m,$(ROOT_MAPS) $(CLAUDE_MAP),--map $(m)) \
     $(foreach p,$(HOST_BASH) $(HOST_PYTHON) $(HOST_GIT) $(ROOT_PROGRAMS),--program $(p)) \
     $(if $(PYTHON_STDLIB),--tree $(PYTHON_STDLIB)) $(foreach t,$(GIT_TREES) $(ROOT_TREES),--tree $(t)) \
     $(foreach t,test idlelib tkinter turtledemo ensurepip pydoc_data,--exclude '$(PYTHON_STDLIB)/$(t)') \
     --exclude '*/config-3*' --exclude '*/_tkinter*' \
     $(foreach t,v/vt100 l/linux x/xterm x/xterm-256color,--file /usr/share/terminfo/$(t) --file /lib/terminfo/$(t)) \
-    --file /usr/bin/pager
+    --file /usr/bin/pager $(if $(ZONE_FILE),--map $(ZONE_FILE)=/etc/localtime)
 ESP_SCRIPTS += $(ROOT_IMAGE)
 BOOT_FILES  += root.img
 
@@ -261,12 +277,16 @@ $(ESP)/boot/conjure.elf: $(KERNEL)
 
 # The bootloader loads each of these files next to the kernel; it has to be
 # told about every one by name.
-$(ESP)/boot/limine/limine.conf: limine.conf $(SCRIPTS) Makefile FORCE
+$(ESP)/boot/limine/limine.conf: limine.conf $(SCRIPTS) $(APPS) Makefile FORCE
 	@mkdir -p $(dir $@)
 	cp $< $@
 	@for f in $(BOOT_FILES); do echo "    module_path: boot():/boot/$$f" >> $@; done
 
 $(ESP)/boot/py/%: python/scripts/%
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(ESP)/boot/apps/%: apps/%
 	@mkdir -p $(dir $@)
 	cp $< $@
 

@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "lwip/dns.h"
+#include "lwip/netif.h"
 #include "lwip/pbuf.h"
 #include "lwip/tcp.h"
 #include "lwip/udp.h"
@@ -365,6 +366,11 @@ void ksock_names(const ksock_t *s, uint32_t *local_ip, uint16_t *local_port, uin
 
 uint32_t *ksock_activity(ksock_t *s) {
     return &s->activity;
+}
+
+uint32_t ksock_address(void) {
+    if (!conjure_net_started() || !netif_default || !netif_is_up(netif_default) || !netif_is_link_up(netif_default)) return 0;
+    return ip4_addr_get_u32(netif_ip4_addr(netif_default));
 }
 
 uint32_t ksock_dns_server(void) {

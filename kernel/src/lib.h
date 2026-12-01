@@ -15,8 +15,7 @@ char *strchr(const char *s, int c);
 char *strrchr(const char *s, int c);
 
 // Kernel log: goes to the serial port and the framebuffer console.
-void kputc(char c);                         // kernel and prompt output: a newline starts a new line
-void kwrite(const char *data, size_t len);  // bytes as a terminal takes them: a line feed only moves down
+void kputc(char c);  // kernel and prompt output, to the log console and the serial port
 void kprintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 _Noreturn void panic(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 _Noreturn void halt_forever(void);

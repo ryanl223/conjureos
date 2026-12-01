@@ -18,6 +18,7 @@
 #include "game/ember.h"
 #include "gfx.h"
 #include "input.h"
+#include "linux/consoles.h"
 #include "linux/process.h"
 
 static bool drawing;  // a script has taken the screen over from the console
@@ -26,6 +27,7 @@ void conjure_text_mode(void) {
     if (!drawing) return;
     drawing = false;
     input_flush();  // keys pressed for the game are not meant for the prompt
+    tty_flush(CONSOLE_PYTHON);
     fbcon_show(true);
 }
 
@@ -130,6 +132,8 @@ static mp_obj_t conjure_scripts(void) {
     for (unsigned i = 0; i < boot_file_count(); i++) {
         const char *name = boot_file_name(i);
         size_t len = strlen(name);
+        // (Those under /boot/apps are for the other Python, the one Linux programs use.)
+        if (strncmp(boot_file_path(i), "/boot/apps/", 11) == 0) continue;
         if (len > 3 && strcmp(name + len - 3, ".py") == 0) mp_obj_list_append(list, mp_obj_new_str(name, len - 3));
     }
     return list;
@@ -179,6 +183,13 @@ static mp_obj_t conjure_trace(mp_obj_t on) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(conjure_trace_obj, conjure_trace);
 
+// console(n): show console n (1 to 4).
+static mp_obj_t conjure_console(mp_obj_t n) {
+    console_switch(mp_obj_get_int(n) - 1);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(conjure_console_obj, conjure_console);
+
 static mp_obj_t conjure_columns(void) {
     return MP_OBJ_NEW_SMALL_INT(fbcon_columns());
 }
@@ -210,6 +221,7 @@ static mp_obj_t conjure_ember(void) {
     fbcon_show(false);
     ember_run();
     input_flush();
+    tty_flush(CONSOLE_PYTHON);
     fbcon_show(true);
     return mp_const_none;
 }
@@ -239,6 +251,7 @@ static const mp_rom_map_elem_t conjure_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_columns), MP_ROM_PTR(&conjure_columns_obj)},
     {MP_ROM_QSTR(MP_QSTR_exec), MP_ROM_PTR(&conjure_exec_obj)},
     {MP_ROM_QSTR(MP_QSTR_trace), MP_ROM_PTR(&conjure_trace_obj)},
+    {MP_ROM_QSTR(MP_QSTR_console), MP_ROM_PTR(&conjure_console_obj)},
     {MP_ROM_QSTR(MP_QSTR_listdir), MP_ROM_PTR(&conjure_listdir_obj)},
     {MP_ROM_QSTR(MP_QSTR_remove), MP_ROM_PTR(&conjure_remove_obj)},
     {MP_ROM_QSTR(MP_QSTR_mkdir), MP_ROM_PTR(&conjure_mkdir_obj)},

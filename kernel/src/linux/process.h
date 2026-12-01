@@ -85,6 +85,8 @@ typedef struct process {
     int pid;   // of this thread
     int tgid;  // of the process: what getpid() reports
     int ppid, pgid, sid;
+    int console;   // whose terminal /dev/tty is for it
+    bool watched;  // the kernel started it and will ask how it ended; nobody else will
     int state;
     int exit_status;  // in the encoding wait() reports: exit code << 8, or the signal that killed it
     char name[64];
@@ -119,10 +121,26 @@ extern bool linux_trace;    // log every system call to the serial port
 
 void linux_init(void);
 
-// Runs a statically linked x86-64 Linux executable, and whatever processes
-// it starts, until it exits. The name is a path, or a bare name to look for
-// in /bin and /usr/bin. Returns the exit status (128 + signal number if it
-// was killed), or a negative errno if it could not be started.
+// Starts a Linux program as a new session on a console's terminal. The
+// first argument is its name: a path, or a bare name to look for in /bin
+// and /usr/bin. Returns its process id, or a negative errno.
+int linux_spawn(int console, int argc, const char *const argv[], const char *directory);
+
+// Gives every thread that can run a turn. This is what makes Linux programs
+// go: it has to be called over and over by whatever is waiting. Returns
+// false if none had anything to do.
+bool linux_step(void);
+
+// Has a program started with linux_spawn ended? If so its record is
+// cleared away and *status is its exit status (128 + signal number if it
+// was killed).
+bool linux_collect(int pid, int *status);
+
+// Ends whatever is left of the session a program started.
+void linux_end_session(int session);
+
+// For the built-in prompt: runs a program on its console and waits for it,
+// with the same result as linux_collect, or a negative errno.
 int linux_run(const char *name, int argc, const char *const argv[]);
 
 // From the exception handlers.
@@ -209,19 +227,24 @@ int64_t socket_name(uint64_t fd, uint64_t addr, uint64_t len_ptr, bool peer);
 int64_t socket_setopt(uint64_t fd, int level, int option, uint64_t value, uint64_t len);
 int64_t socket_getopt(uint64_t fd, int level, int option, uint64_t value, uint64_t len_ptr);
 uint32_t socket_dns_server(void);  // IPv4 address in network byte order, or 0
+uint32_t socket_address(void);     // this machine's own, likewise
 
 // Files whose contents are made up when they are opened (proc.c).
-enum { PROC_MAPS = 1, PROC_STATUS, PROC_STAT, PROC_MEMINFO, PROC_UPTIME, PROC_LOADAVG, PROC_CPU_STAT, PROC_RESOLV, PROC_STATM };
+enum { PROC_MAPS = 1, PROC_STATUS, PROC_STAT, PROC_MEMINFO, PROC_UPTIME, PROC_LOADAVG, PROC_CPU_STAT, PROC_RESOLV, PROC_STATM, PROC_CONJURE };
 inode_t *proc_snapshot(int which);
 
-// The terminal.
-void tty_reset(int pgid);
-void tty_poll(void);  // moves typed keys into the terminal's input
-bool tty_readable(void);
-bool tty_raw(void);
+// The terminals, one for each console (tty.c).
+void tty_reset(int console, int pgid);
+void tty_poll(void);  // moves typed keys into the input of the terminal on the screen
+void tty_inject(int console, const char *text);
+int tty_take(int console);
+void tty_flush(int console);
+bool tty_owned(int console);
+bool tty_readable(int console);
+bool tty_raw(int console);
 // A note for whoever is debugging: on the screen, unless a full-screen
 // program has it, and always on the serial port.
 void linux_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-int64_t tty_read(void *buf, uint64_t len);
-int64_t tty_write(const void *buf, uint64_t len);
-int64_t tty_ioctl(uint64_t request, uint64_t arg);
+int64_t tty_read(int console, void *buf, uint64_t len);
+int64_t tty_write(int console, const void *buf, uint64_t len);
+int64_t tty_ioctl(int console, uint64_t request, uint64_t arg);

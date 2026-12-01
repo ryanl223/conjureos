@@ -267,6 +267,14 @@ bool store_active(void) {
     return disk != NULL;
 }
 
+uint64_t store_used_kib(void) {
+    return (pending_pos + pending_len) >> 10;
+}
+
+uint64_t store_size_kib(void) {
+    return half_sectors * SECTOR_SIZE >> 10;
+}
+
 void store_flush(void) {
     if (!disk) return;
     write_pending();

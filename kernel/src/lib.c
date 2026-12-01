@@ -44,11 +44,6 @@ void kputc(char c) {
     fbcon_putc(c);
 }
 
-void kwrite(const char *data, size_t len) {
-    for (size_t i = 0; i < len; i++) serial_putc(data[i]);
-    fbcon_write(data, len);
-}
-
 // Formatting is shared by the log and by ksnprintf: characters go to a sink.
 typedef void (*put_fn)(char c, void *ctx);
 

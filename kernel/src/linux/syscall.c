@@ -3,6 +3,7 @@
 #include "lib.h"
 #include "linux/errno.h"
 #include "linux/fs.h"
+#include "fbcon.h"
 #include "linux/process.h"
 #include "linux/store.h"
 #include "mm.h"
@@ -149,7 +150,7 @@ void linux_note(const char *fmt, ...) {
     __builtin_va_start(ap, fmt);
     int n = kvsnprintf(text, sizeof text, fmt, ap);
     __builtin_va_end(ap);
-    if (!tty_raw()) {
+    if (!tty_raw(FBCON_LOG)) {  // unless a full-screen program has the log console
         kprintf("%s", text);
         return;
     }

@@ -490,6 +490,10 @@ int64_t socket_getopt(uint64_t fd, int level, int option, uint64_t value, uint64
     return 0;
 }
 
+uint32_t socket_address(void) {
+    return NET(ksock_address());
+}
+
 uint32_t socket_dns_server(void) {
     return NET(ksock_dns_server());
 }

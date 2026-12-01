@@ -8,6 +8,7 @@
 #define MAX_FONT_H 32
 #define MAX_SCALE  4
 #define COLUMNS_WANTED 160  // what the choice of text size aims for
+#define STATUS_BG 0x1c1f26
 #define MAX_PARAMS 24
 
 #define DEFAULT_FG 0xd0d0d0
@@ -30,51 +31,62 @@ static uint32_t font_w = FONT_W, font_h = FONT_H;  // a character, in the font's
 static uint32_t origin_x, origin_y;                // where the text starts: there is a margin all round
 static bool visible = true;
 
-// The text: a main screen, and the alternate one full-screen programs
-// switch to so that what was there before comes back when they leave.
+// One terminal: its text, cursor, colours, modes and half-read escape
+// sequences. There are several, and one of them is on the screen.
+typedef struct {
+    // The text: a main screen, and the alternate one full-screen programs
+    // switch to so that what was there before comes back when they leave.
+    cell_t main_screen[MAX_ROWS][MAX_COLS], alt_screen[MAX_ROWS][MAX_COLS];
+    cell_t (*cells)[MAX_COLS];
+    // The cursor and the "pen" new text is written with.
+    uint32_t cur_col, cur_row;  // cur_col == cols: the line is full, and the next character wraps
+    uint32_t pen_fg, pen_bg;
+    uint8_t pen_attr;
+    struct { uint32_t col, row, fg, bg; uint8_t attr; } saved, saved_main;
+    uint32_t region_top, region_bottom;  // the rows that scroll, inclusive
+    bool application_keys, cursor_hidden, no_wrap, line_drawing;
+    uint32_t last_char;
+    // The parser.
+    enum { TEXT, ESCAPE, CONTROL, COMMAND, STRING, CHARSET } state;
+    uint32_t params[MAX_PARAMS];
+    bool joined[MAX_PARAMS];  // this parameter followed a colon rather than a semicolon
+    unsigned nparams;
+    char marker, intermediate;  // "ESC [ ?" and the like; "ESC [ ... SP q" and the like
+    char command[64];           // an "ESC ]" command, as far as it fits
+    unsigned command_len;
+    bool string_escape;         // ESC seen inside a string: a backslash would end it
+    char charset_slot;          // which of the four character-set slots is being filled
+    uint32_t utf_char;
+    int utf_more;
+    bool unseen;                // something was written while it was not on the screen
+} term_t;
+
+static term_t terms[FBCON_CONSOLES];
+static term_t *t = &terms[FBCON_LOG];  // the one being written to
+static int on_screen = FBCON_LOG;      // the one that is drawn
+
 // "shown" is what has actually been drawn, so that only cells that differ
-// are drawn again.
-static cell_t main_screen[MAX_ROWS][MAX_COLS], alt_screen[MAX_ROWS][MAX_COLS], shown[MAX_ROWS][MAX_COLS];
-static cell_t (*cells)[MAX_COLS] = main_screen;
+// are drawn again. Its last row in use is the status line, which belongs to
+// no terminal.
+static cell_t shown[MAX_ROWS][MAX_COLS], status[MAX_COLS];
 static uint16_t dirty_from[MAX_ROWS], dirty_to[MAX_ROWS];  // per row, the columns that may need drawing
 static uint32_t shown_cursor_row, shown_cursor_col;
+static bool status_dirty;
 
-// The cursor and the "pen" new text is written with.
-static uint32_t cur_col, cur_row;  // cur_col == cols: the line is full, and the next character wraps
-static uint32_t pen_fg = DEFAULT_FG, pen_bg = DEFAULT_BG;
-static uint8_t pen_attr;
-static struct { uint32_t col, row, fg, bg; uint8_t attr; } saved, saved_main;
-static uint32_t region_top, region_bottom;  // the rows that scroll, inclusive
-static bool application_keys, cursor_hidden, no_wrap, line_drawing;
-static uint32_t last_char = ' ';
+static void (*reply_to)(int console, const char *text, size_t len);
 
-// The parser.
-static enum { TEXT, ESCAPE, CONTROL, COMMAND, STRING, CHARSET } state;
-static uint32_t params[MAX_PARAMS];
-static bool joined[MAX_PARAMS];  // this parameter followed a colon rather than a semicolon
-static unsigned nparams;
-static char marker, intermediate;  // "ESC [ ?" and the like; "ESC [ ... SP q" and the like
-static char command[64];           // an "ESC ]" command, as far as it fits
-static unsigned command_len;
-static bool string_escape;         // ESC seen inside a string: a backslash would end it
-static char charset_slot;          // which of the four character-set slots is being filled
-static uint32_t utf_char;
-static int utf_more;
-
-static void (*reply_to)(const char *text, size_t len);
-
-void fbcon_set_reply(void (*reply)(const char *text, size_t len)) {
+void fbcon_set_reply(void (*reply)(int console, const char *text, size_t len)) {
     reply_to = reply;
 }
 
 bool fbcon_application_keys(void) {
-    return application_keys;
+    return terms[on_screen].application_keys;
 }
 
 // ---- drawing ----
 
 static void mark(uint32_t row, uint32_t from, uint32_t to) {
-    if (row >= rows) return;
+    if (row >= rows || t != &terms[on_screen]) return;
     if (to > cols) to = cols;
     if (dirty_from[row] >= dirty_to[row]) {
         dirty_from[row] = (uint16_t)from;
@@ -253,20 +265,31 @@ static bool same(cell_t a, cell_t b) {
     return a.ch == b.ch && a.fg == b.fg && a.bg == b.bg && a.attr == b.attr;
 }
 
-// Brings the screen up to date with the text.
+static void draw_status(void) {
+    if (!fb || !visible || !status_dirty) return;
+    status_dirty = false;
+    for (uint32_t c = 0; c < cols; c++) {
+        if (same(status[c], shown[rows][c])) continue;
+        draw(rows, c, status[c]);
+        shown[rows][c] = status[c];
+    }
+}
+
+// Brings the screen up to date with the text of the terminal on it.
 static void flush(void) {
-    if (!fb || !visible) return;
-    uint32_t cursor_col = cur_col < cols ? cur_col : cols - 1;
+    draw_status();
+    if (!fb || !visible || t != &terms[on_screen]) return;
+    uint32_t cursor_col = t->cur_col < cols ? t->cur_col : cols - 1;
     mark(shown_cursor_row, shown_cursor_col ? shown_cursor_col - 1 : 0, shown_cursor_col + 2);
-    mark(cur_row, cursor_col ? cursor_col - 1 : 0, cursor_col + 2);
-    shown_cursor_row = cur_row, shown_cursor_col = cursor_col;
+    mark(t->cur_row, cursor_col ? cursor_col - 1 : 0, cursor_col + 2);
+    shown_cursor_row = t->cur_row, shown_cursor_col = cursor_col;
     for (uint32_t r = 0; r < rows; r++) {
         for (uint32_t c = dirty_from[r]; c < dirty_to[r]; c++) {
             // The right half of a wide character is drawn with its left half.
-            uint32_t at = (cells[r][c].attr & WIDE_REST) && c > 0 ? c - 1 : c;
-            cell_t want = cells[r][at];
+            uint32_t at = (t->cells[r][c].attr & WIDE_REST) && c > 0 ? c - 1 : c;
+            cell_t want = t->cells[r][at];
             bool pair = (want.attr & WIDE) && at + 1 < cols;
-            if (!cursor_hidden && r == cur_row && (cursor_col == at || (pair && cursor_col == at + 1))) want.attr |= CURSOR;
+            if (!t->cursor_hidden && r == t->cur_row && (cursor_col == at || (pair && cursor_col == at + 1))) want.attr |= CURSOR;
             if (same(want, shown[r][at])) continue;
             draw(r, at, want);
             shown[r][at] = want;
@@ -276,29 +299,36 @@ static void flush(void) {
     }
 }
 
+// Draws everything afresh: the terminal on the screen, and under it the
+// status line, whose colour runs to the edges of the screen.
 static void repaint(void) {
     if (!fb) return;
+    uint64_t status_top = origin_y + (uint64_t)rows * font_h * scale;
     for (uint64_t y = 0; y < fb->height; y++) {
-        uint32_t *p = (uint32_t *)((uint8_t *)fb->address + y * fb->pitch);
-        for (uint64_t x = 0; x < fb->width; x++) p[x] = pixel(DEFAULT_BG);
+        uint32_t *p = (uint32_t *)((uint8_t *)fb->address + y * fb->pitch), color = pixel(y >= status_top ? STATUS_BG : DEFAULT_BG);
+        for (uint64_t x = 0; x < fb->width; x++) p[x] = color;
     }
-    for (uint32_t r = 0; r < rows; r++)
-        for (uint32_t c = 0; c < cols; c++) shown[r][c] = (cell_t){' ', DEFAULT_FG, DEFAULT_BG, 0};
+    for (uint32_t r = 0; r <= rows; r++)
+        for (uint32_t c = 0; c < cols; c++) shown[r][c] = (cell_t){' ', DEFAULT_FG, r == rows ? STATUS_BG : DEFAULT_BG, 0};
+    term_t *writing = t;
+    t = &terms[on_screen];
+    status_dirty = true;
     mark_rows(0, rows - 1);
     flush();
+    t = writing;
 }
 
 // ---- the text ----
 
 static cell_t blank(void) {
-    return (cell_t){' ', pen_fg, pen_bg, 0};  // erasing leaves the current background colour
+    return (cell_t){' ', t->pen_fg, t->pen_bg, 0};  // erasing leaves the current background colour
 }
 
 // Writes a cell, taking care not to leave half of a wide character behind.
 static void set_cell(uint32_t row, uint32_t col, cell_t c) {
-    cell_t *old = &cells[row][col];
-    if ((old->attr & WIDE_REST) && col > 0) cells[row][col - 1] = blank(), mark(row, col - 1, col);
-    if ((old->attr & WIDE) && col + 1 < cols) cells[row][col + 1] = blank(), mark(row, col + 1, col + 2);
+    cell_t *old = &t->cells[row][col];
+    if ((old->attr & WIDE_REST) && col > 0) t->cells[row][col - 1] = blank(), mark(row, col - 1, col);
+    if ((old->attr & WIDE) && col + 1 < cols) t->cells[row][col + 1] = blank(), mark(row, col + 1, col + 2);
     *old = c;
     mark(row, col, col + 1);
 }
@@ -312,24 +342,24 @@ static void scroll(uint32_t top, uint32_t bottom, uint32_t n, bool up) {
     if (top > bottom || bottom >= rows) return;
     uint32_t height = bottom - top + 1;
     if (n > height) n = height;
-    size_t row_size = sizeof cells[0];
-    if (up) memmove(cells[top], cells[top + n], (height - n) * row_size);
-    else memmove(cells[top + n], cells[top], (height - n) * row_size);
+    size_t row_size = sizeof t->cells[0];
+    if (up) memmove(t->cells[top], t->cells[top + n], (height - n) * row_size);
+    else memmove(t->cells[top + n], t->cells[top], (height - n) * row_size);
     for (uint32_t i = 0; i < n; i++) {
         uint32_t r = up ? bottom - i : top + i;
-        for (uint32_t c = 0; c < cols; c++) cells[r][c] = blank();
+        for (uint32_t c = 0; c < cols; c++) t->cells[r][c] = blank();
     }
     mark_rows(top, bottom);
 }
 
 static void line_feed(void) {
-    if (cur_row == region_bottom) scroll(region_top, region_bottom, 1, true);
-    else if (cur_row + 1 < rows) cur_row++;
+    if (t->cur_row == t->region_bottom) scroll(t->region_top, t->region_bottom, 1, true);
+    else if (t->cur_row + 1 < rows) t->cur_row++;
 }
 
 static void reverse_line_feed(void) {
-    if (cur_row == region_top) scroll(region_top, region_bottom, 1, false);
-    else if (cur_row > 0) cur_row--;
+    if (t->cur_row == t->region_top) scroll(t->region_top, t->region_bottom, 1, false);
+    else if (t->cur_row > 0) t->cur_row--;
 }
 
 // How many cells a character takes: none for marks that combine with the
@@ -360,23 +390,23 @@ static const uint16_t line_chars[31] = {
 };
 
 static void put_char(uint32_t ch) {
-    if (line_drawing && ch >= 0x60 && ch <= 0x7e) ch = line_chars[ch - 0x60];
+    if (t->line_drawing && ch >= 0x60 && ch <= 0x7e) ch = line_chars[ch - 0x60];
     int width = width_of(ch);
     if (!width) return;
-    if (cur_col + (uint32_t)width > cols) {
-        if (no_wrap) {
-            cur_col = cols - (uint32_t)width;
+    if (t->cur_col + (uint32_t)width > cols) {
+        if (t->no_wrap) {
+            t->cur_col = cols - (uint32_t)width;
         } else {
-            cur_col = 0;
+            t->cur_col = 0;
             line_feed();
         }
     }
-    set_cell(cur_row, cur_col, (cell_t){ch, pen_fg, pen_bg, (uint8_t)(pen_attr | (width == 2 ? WIDE : 0))});
-    if (width == 2) set_cell(cur_row, cur_col + 1, (cell_t){' ', pen_fg, pen_bg, (uint8_t)(pen_attr | WIDE_REST)});
+    set_cell(t->cur_row, t->cur_col, (cell_t){ch, t->pen_fg, t->pen_bg, (uint8_t)(t->pen_attr | (width == 2 ? WIDE : 0))});
+    if (width == 2) set_cell(t->cur_row, t->cur_col + 1, (cell_t){' ', t->pen_fg, t->pen_bg, (uint8_t)(t->pen_attr | WIDE_REST)});
     // set_cell on the second half blanked the first as a stray half: put it back.
-    if (width == 2) cells[cur_row][cur_col] = (cell_t){ch, pen_fg, pen_bg, (uint8_t)(pen_attr | WIDE)};
-    cur_col += (uint32_t)width;
-    last_char = ch;
+    if (width == 2) t->cells[t->cur_row][t->cur_col] = (cell_t){ch, t->pen_fg, t->pen_bg, (uint8_t)(t->pen_attr | WIDE)};
+    t->cur_col += (uint32_t)width;
+    t->last_char = ch;
 }
 
 // ---- colours ----
@@ -402,55 +432,55 @@ static uint32_t indexed_color(uint32_t n) {
 // may have an empty extra field before the red). Returns how many
 // parameters after the 38 it used.
 static unsigned extended_color(unsigned i, uint32_t *out) {
-    if (i + 1 >= nparams) return 0;
-    if (params[i + 1] == 5 && i + 2 < nparams) {
-        *out = indexed_color(params[i + 2]);
+    if (i + 1 >= t->nparams) return 0;
+    if (t->params[i + 1] == 5 && i + 2 < t->nparams) {
+        *out = indexed_color(t->params[i + 2]);
         return 2;
     }
-    if (params[i + 1] == 2) {
+    if (t->params[i + 1] == 2) {
         unsigned linked = 0;  // how many following parameters hang on by colons
-        while (i + 1 + linked < nparams && joined[i + 1 + linked]) linked++;
+        while (i + 1 + linked < t->nparams && t->joined[i + 1 + linked]) linked++;
         unsigned first = i + 2 + (linked >= 5 ? 1 : 0);
-        if (first + 2 < nparams) *out = (params[first] & 0xff) << 16 | (params[first + 1] & 0xff) << 8 | (params[first + 2] & 0xff);
+        if (first + 2 < t->nparams) *out = (t->params[first] & 0xff) << 16 | (t->params[first + 1] & 0xff) << 8 | (t->params[first + 2] & 0xff);
         return linked >= 5 ? 5 : 4;
     }
     return 1;
 }
 
 static void set_attributes(void) {
-    if (!nparams) nparams = 1;  // "ESC [ m" means reset
-    for (unsigned i = 0; i < nparams; i++) {
-        uint32_t p = params[i];
+    if (!t->nparams) t->nparams = 1;  // "ESC [ m" means reset
+    for (unsigned i = 0; i < t->nparams; i++) {
+        uint32_t p = t->params[i];
         switch (p) {
-        case 0: pen_fg = DEFAULT_FG, pen_bg = DEFAULT_BG, pen_attr = 0; break;
-        case 1: pen_attr |= BOLD; break;
-        case 2: pen_attr |= DIM; break;
+        case 0: t->pen_fg = DEFAULT_FG, t->pen_bg = DEFAULT_BG, t->pen_attr = 0; break;
+        case 1: t->pen_attr |= BOLD; break;
+        case 2: t->pen_attr |= DIM; break;
         case 4:  // underline, possibly with a style: "4:0" is none
-            if (i + 1 < nparams && joined[i + 1]) {
+            if (i + 1 < t->nparams && t->joined[i + 1]) {
                 i++;
-                if (params[i]) pen_attr |= UNDERLINE;
-                else pen_attr &= (uint8_t)~UNDERLINE;
+                if (t->params[i]) t->pen_attr |= UNDERLINE;
+                else t->pen_attr &= (uint8_t)~UNDERLINE;
             } else {
-                pen_attr |= UNDERLINE;
+                t->pen_attr |= UNDERLINE;
             }
             break;
-        case 21: pen_attr |= UNDERLINE; break;
-        case 7: pen_attr |= INVERSE; break;
-        case 9: pen_attr |= STRIKE; break;
-        case 22: pen_attr &= (uint8_t)~(BOLD | DIM); break;
-        case 24: pen_attr &= (uint8_t)~UNDERLINE; break;
-        case 27: pen_attr &= (uint8_t)~INVERSE; break;
-        case 29: pen_attr &= (uint8_t)~STRIKE; break;
-        case 38: i += extended_color(i, &pen_fg); break;
-        case 48: i += extended_color(i, &pen_bg); break;
+        case 21: t->pen_attr |= UNDERLINE; break;
+        case 7: t->pen_attr |= INVERSE; break;
+        case 9: t->pen_attr |= STRIKE; break;
+        case 22: t->pen_attr &= (uint8_t)~(BOLD | DIM); break;
+        case 24: t->pen_attr &= (uint8_t)~UNDERLINE; break;
+        case 27: t->pen_attr &= (uint8_t)~INVERSE; break;
+        case 29: t->pen_attr &= (uint8_t)~STRIKE; break;
+        case 38: i += extended_color(i, &t->pen_fg); break;
+        case 48: i += extended_color(i, &t->pen_bg); break;
         case 58: { uint32_t unused; i += extended_color(i, &unused); break; }  // underline colour
-        case 39: pen_fg = DEFAULT_FG; break;
-        case 49: pen_bg = DEFAULT_BG; break;
+        case 39: t->pen_fg = DEFAULT_FG; break;
+        case 49: t->pen_bg = DEFAULT_BG; break;
         default:
-            if (p >= 30 && p <= 37) pen_fg = basic_colors[p - 30];
-            else if (p >= 40 && p <= 47) pen_bg = basic_colors[p - 40];
-            else if (p >= 90 && p <= 97) pen_fg = basic_colors[p - 90 + 8];
-            else if (p >= 100 && p <= 107) pen_bg = basic_colors[p - 100 + 8];
+            if (p >= 30 && p <= 37) t->pen_fg = basic_colors[p - 30];
+            else if (p >= 40 && p <= 47) t->pen_bg = basic_colors[p - 40];
+            else if (p >= 90 && p <= 97) t->pen_fg = basic_colors[p - 90 + 8];
+            else if (p >= 100 && p <= 107) t->pen_bg = basic_colors[p - 100 + 8];
         }
     }
 }
@@ -458,146 +488,149 @@ static void set_attributes(void) {
 // ---- control sequences ----
 
 static void answer(const char *text) {
-    if (reply_to) reply_to(text, strlen(text));
+    if (reply_to) reply_to((int)(t - terms), text, strlen(text));
 }
 
 static void save_cursor(void) {
-    saved.col = cur_col, saved.row = cur_row, saved.fg = pen_fg, saved.bg = pen_bg, saved.attr = pen_attr;
+    t->saved.col = t->cur_col, t->saved.row = t->cur_row, t->saved.fg = t->pen_fg, t->saved.bg = t->pen_bg, t->saved.attr = t->pen_attr;
 }
 
 static void restore_cursor(void) {
-    cur_col = saved.col < cols ? saved.col : cols - 1;
-    cur_row = saved.row < rows ? saved.row : rows - 1;
-    pen_fg = saved.fg, pen_bg = saved.bg, pen_attr = saved.attr;
+    t->cur_col = t->saved.col < cols ? t->saved.col : cols - 1;
+    t->cur_row = t->saved.row < rows ? t->saved.row : rows - 1;
+    t->pen_fg = t->saved.fg, t->pen_bg = t->saved.bg, t->pen_attr = t->saved.attr;
 }
 
 static void use_alternate(bool on) {
-    if ((cells == alt_screen) == on) return;
+    if ((t->cells == t->alt_screen) == on) return;
     if (on) {
-        saved_main.col = cur_col, saved_main.row = cur_row, saved_main.fg = pen_fg, saved_main.bg = pen_bg, saved_main.attr = pen_attr;
-        cells = alt_screen;
+        t->saved_main.col = t->cur_col, t->saved_main.row = t->cur_row, t->saved_main.fg = t->pen_fg, t->saved_main.bg = t->pen_bg, t->saved_main.attr = t->pen_attr;
+        t->cells = t->alt_screen;
         for (uint32_t r = 0; r < rows; r++)
-            for (uint32_t c = 0; c < cols; c++) cells[r][c] = (cell_t){' ', DEFAULT_FG, DEFAULT_BG, 0};
+            for (uint32_t c = 0; c < cols; c++) t->cells[r][c] = (cell_t){' ', DEFAULT_FG, DEFAULT_BG, 0};
     } else {
-        cells = main_screen;
-        cur_col = saved_main.col, cur_row = saved_main.row, pen_fg = saved_main.fg, pen_bg = saved_main.bg, pen_attr = saved_main.attr;
+        t->cells = t->main_screen;
+        t->cur_col = t->saved_main.col, t->cur_row = t->saved_main.row, t->pen_fg = t->saved_main.fg, t->pen_bg = t->saved_main.bg, t->pen_attr = t->saved_main.attr;
     }
-    region_top = 0, region_bottom = rows - 1;
+    t->region_top = 0, t->region_bottom = rows - 1;
     mark_rows(0, rows - 1);
 }
 
 static void set_mode(uint32_t mode, bool on) {
     switch (mode) {
-    case 1: application_keys = on; break;
-    case 7: no_wrap = !on; break;
-    case 25: cursor_hidden = !on; break;
+    case 1: t->application_keys = on; break;
+    case 7: t->no_wrap = !on; break;
+    case 25: t->cursor_hidden = !on; break;
     case 47: case 1047: case 1049: use_alternate(on); break;
     // Mouse reporting, bracketed paste, focus events, synchronised updates
     // and the rest are accepted without effect.
     }
 }
 
-void fbcon_reset_modes(void) {
+void fbcon_reset_modes(int console) {
+    term_t *writing = t;
+    t = &terms[console];
     use_alternate(false);
-    application_keys = cursor_hidden = no_wrap = line_drawing = false;
-    pen_fg = DEFAULT_FG, pen_bg = DEFAULT_BG, pen_attr = 0;
-    region_top = 0, region_bottom = rows - 1;
-    state = TEXT;
-    utf_more = 0;
+    t->application_keys = t->cursor_hidden = t->no_wrap = t->line_drawing = false;
+    t->pen_fg = DEFAULT_FG, t->pen_bg = DEFAULT_BG, t->pen_attr = 0;
+    t->region_top = 0, t->region_bottom = rows - 1;
+    t->state = TEXT;
+    t->utf_more = 0;
     flush();
+    t = writing;
 }
 
 static void control_sequence(char final) {
     char text[48];
-    uint32_t p0 = params[0], p1 = nparams > 1 ? params[1] : 0;
+    uint32_t p0 = t->params[0], p1 = t->nparams > 1 ? t->params[1] : 0;
     uint32_t n = p0 ? p0 : 1;
 
-    if (intermediate) {
+    if (t->intermediate) {
         // "ESC [ ? n $ p" asks whether a mode is on; "not known" is a safe answer.
-        if (intermediate == '$' && final == 'p' && marker == '?') {
+        if (t->intermediate == '$' && final == 'p' && t->marker == '?') {
             ksnprintf(text, sizeof text, "\x1b[?%u;0$y", p0);
             answer(text);
         }
         return;  // cursor shape and other refinements
     }
-    if (marker == '?') {
+    if (t->marker == '?') {
         if (final == 'h' || final == 'l')
-            for (unsigned i = 0; i < (nparams ? nparams : 1); i++) set_mode(params[i], final == 'h');
+            for (unsigned i = 0; i < (t->nparams ? t->nparams : 1); i++) set_mode(t->params[i], final == 'h');
         return;
     }
-    if (marker == '>') {
+    if (t->marker == '>') {
         if (final == 'c') answer("\x1b[>0;10;1c");                 // which terminal: a plain VT100-alike
         if (final == 'q') answer("\x1bP>|ConjureOS console\x1b\\");  // its name
         return;
     }
-    if (marker) return;
+    if (t->marker) return;
 
-    if (cur_col >= cols && final != 'm' && final != 'n' && final != 'h' && final != 'l') cur_col = cols - 1;  // a pending wrap is cancelled by movement
+    if (t->cur_col >= cols && final != 'm' && final != 'n' && final != 'h' && final != 'l') t->cur_col = cols - 1;  // a pending wrap is cancelled by movement
     switch (final) {
-    case 'A': cur_row = cur_row > n ? cur_row - n : 0; break;
-    case 'B': case 'e': cur_row = cur_row + n < rows ? cur_row + n : rows - 1; break;
-    case 'C': case 'a': cur_col = cur_col + n < cols ? cur_col + n : cols - 1; break;
-    case 'D': cur_col = cur_col > n ? cur_col - n : 0; break;
-    case 'E': cur_col = 0; cur_row = cur_row + n < rows ? cur_row + n : rows - 1; break;
-    case 'F': cur_col = 0; cur_row = cur_row > n ? cur_row - n : 0; break;
-    case 'G': case '\x60': cur_col = n - 1 < cols ? n - 1 : cols - 1; break;
-    case 'd': cur_row = n - 1 < rows ? n - 1 : rows - 1; break;
+    case 'A': t->cur_row = t->cur_row > n ? t->cur_row - n : 0; break;
+    case 'B': case 'e': t->cur_row = t->cur_row + n < rows ? t->cur_row + n : rows - 1; break;
+    case 'C': case 'a': t->cur_col = t->cur_col + n < cols ? t->cur_col + n : cols - 1; break;
+    case 'D': t->cur_col = t->cur_col > n ? t->cur_col - n : 0; break;
+    case 'E': t->cur_col = 0; t->cur_row = t->cur_row + n < rows ? t->cur_row + n : rows - 1; break;
+    case 'F': t->cur_col = 0; t->cur_row = t->cur_row > n ? t->cur_row - n : 0; break;
+    case 'G': case '\x60': t->cur_col = n - 1 < cols ? n - 1 : cols - 1; break;
+    case 'd': t->cur_row = n - 1 < rows ? n - 1 : rows - 1; break;
     case 'H': case 'f':  // row ; column, both from 1
-        cur_row = n - 1 < rows ? n - 1 : rows - 1;
-        cur_col = (p1 ? p1 : 1) - 1 < cols ? (p1 ? p1 : 1) - 1 : cols - 1;
+        t->cur_row = n - 1 < rows ? n - 1 : rows - 1;
+        t->cur_col = (p1 ? p1 : 1) - 1 < cols ? (p1 ? p1 : 1) - 1 : cols - 1;
         break;
-    case 'I': cur_col = (cur_col / 8 + n) * 8 < cols ? (cur_col / 8 + n) * 8 : cols - 1; break;
-    case 'Z': cur_col = cur_col / 8 >= n ? (cur_col - 1) / 8 * 8 : 0; break;
+    case 'I': t->cur_col = (t->cur_col / 8 + n) * 8 < cols ? (t->cur_col / 8 + n) * 8 : cols - 1; break;
+    case 'Z': t->cur_col = t->cur_col / 8 >= n ? (t->cur_col - 1) / 8 * 8 : 0; break;
     case 'J':  // erase in display: 0 to the end, 1 from the start, 2 or 3 everything
         if (p0 == 0) {
-            erase(cur_row, cur_col, cols);
-            for (uint32_t r = cur_row + 1; r < rows; r++) erase(r, 0, cols);
+            erase(t->cur_row, t->cur_col, cols);
+            for (uint32_t r = t->cur_row + 1; r < rows; r++) erase(r, 0, cols);
         } else if (p0 == 1) {
-            for (uint32_t r = 0; r < cur_row; r++) erase(r, 0, cols);
-            erase(cur_row, 0, cur_col + 1);
+            for (uint32_t r = 0; r < t->cur_row; r++) erase(r, 0, cols);
+            erase(t->cur_row, 0, t->cur_col + 1);
         } else {
             for (uint32_t r = 0; r < rows; r++) erase(r, 0, cols);
         }
         break;
     case 'K':  // erase in line, the same three ways
-        if (p0 == 0) erase(cur_row, cur_col, cols);
-        else if (p0 == 1) erase(cur_row, 0, cur_col + 1);
-        else erase(cur_row, 0, cols);
+        if (p0 == 0) erase(t->cur_row, t->cur_col, cols);
+        else if (p0 == 1) erase(t->cur_row, 0, t->cur_col + 1);
+        else erase(t->cur_row, 0, cols);
         break;
     case 'L':  // insert lines at the cursor, pushing the rest of the region down
-        if (cur_row >= region_top && cur_row <= region_bottom) scroll(cur_row, region_bottom, n, false);
+        if (t->cur_row >= t->region_top && t->cur_row <= t->region_bottom) scroll(t->cur_row, t->region_bottom, n, false);
         break;
     case 'M':  // delete lines
-        if (cur_row >= region_top && cur_row <= region_bottom) scroll(cur_row, region_bottom, n, true);
+        if (t->cur_row >= t->region_top && t->cur_row <= t->region_bottom) scroll(t->cur_row, t->region_bottom, n, true);
         break;
     case '@': case 'P': {  // insert blanks, or delete characters, in the line
-        if (n > cols - cur_col) n = cols - cur_col;
-        cell_t *line = cells[cur_row];
-        if (final == '@') memmove(&line[cur_col + n], &line[cur_col], (cols - cur_col - n) * sizeof(cell_t));
-        else memmove(&line[cur_col], &line[cur_col + n], (cols - cur_col - n) * sizeof(cell_t));
-        for (uint32_t i = 0; i < n; i++) line[final == '@' ? cur_col + i : cols - 1 - i] = blank();
-        mark(cur_row, cur_col, cols);
+        if (n > cols - t->cur_col) n = cols - t->cur_col;
+        cell_t *line = t->cells[t->cur_row];
+        if (final == '@') memmove(&line[t->cur_col + n], &line[t->cur_col], (cols - t->cur_col - n) * sizeof(cell_t));
+        else memmove(&line[t->cur_col], &line[t->cur_col + n], (cols - t->cur_col - n) * sizeof(cell_t));
+        for (uint32_t i = 0; i < n; i++) line[final == '@' ? t->cur_col + i : cols - 1 - i] = blank();
+        mark(t->cur_row, t->cur_col, cols);
         break;
     }
-    case 'X': erase(cur_row, cur_col, cur_col + n); break;
-    case 'S': scroll(region_top, region_bottom, n, true); break;
-    case 'T': scroll(region_top, region_bottom, n, false); break;
+    case 'X': erase(t->cur_row, t->cur_col, t->cur_col + n); break;
+    case 'S': scroll(t->region_top, t->region_bottom, n, true); break;
+    case 'T': scroll(t->region_top, t->region_bottom, n, false); break;
     case 'b':
-        for (uint32_t i = 0; i < n && i < cols * rows; i++) put_char(last_char);
+        for (uint32_t i = 0; i < n && i < cols * rows; i++) put_char(t->last_char);
         break;
     case 'm': set_attributes(); break;
     case 'r':  // the rows that scroll; the cursor goes home
-        region_top = n - 1 < rows ? n - 1 : 0;
-        region_bottom = p1 && p1 - 1 < rows ? p1 - 1 : rows - 1;
-        if (region_top >= region_bottom) region_top = 0, region_bottom = rows - 1;
-        cur_col = cur_row = 0;
+        t->region_top = n - 1 < rows ? n - 1 : 0;
+        t->region_bottom = p1 && p1 - 1 < rows ? p1 - 1 : rows - 1;
+        if (t->region_top >= t->region_bottom) t->region_top = 0, t->region_bottom = rows - 1;
+        t->cur_col = t->cur_row = 0;
         break;
     case 's': save_cursor(); break;
     case 'u': restore_cursor(); break;
     case 'n':  // questions: are you all right? where is the cursor?
         if (p0 == 5) answer("\x1b[0n");
         if (p0 == 6) {
-            ksnprintf(text, sizeof text, "\x1b[%u;%uR", cur_row + 1, (cur_col < cols ? cur_col : cols - 1) + 1);
+            ksnprintf(text, sizeof text, "\x1b[%u;%uR", t->cur_row + 1, (t->cur_col < cols ? t->cur_col : cols - 1) + 1);
             answer(text);
         }
         break;
@@ -615,100 +648,100 @@ static void control_sequence(char final) {
 // none of; the ones acted on ask what the default colours are, which
 // programs use to tell a dark terminal from a light one.
 static void run_command(bool ended_by_bell) {
-    command[command_len] = '\0';
+    t->command[t->command_len] = '\0';
     char text[48];
-    if (strcmp(command, "10;?") == 0 || strcmp(command, "11;?") == 0) {
-        uint32_t color = command[1] == '0' ? DEFAULT_FG : DEFAULT_BG, r = color >> 16 & 0xff, g = color >> 8 & 0xff, b = color & 0xff;
+    if (strcmp(t->command, "10;?") == 0 || strcmp(t->command, "11;?") == 0) {
+        uint32_t color = t->command[1] == '0' ? DEFAULT_FG : DEFAULT_BG, r = color >> 16 & 0xff, g = color >> 8 & 0xff, b = color & 0xff;
         // The answer ends the way the question did.
-        ksnprintf(text, sizeof text, "\x1b]1%c;rgb:%02x%02x/%02x%02x/%02x%02x%s", command[1], r, r, g, g, b, b, ended_by_bell ? "\a" : "\x1b\\");
+        ksnprintf(text, sizeof text, "\x1b]1%c;rgb:%02x%02x/%02x%02x/%02x%02x%s", t->command[1], r, r, g, g, b, b, ended_by_bell ? "\a" : "\x1b\\");
         answer(text);
     }
 }
 
 static void put(uint8_t byte) {
     // Strings (commands and the like) run to a BEL or to "ESC \".
-    if (state == COMMAND || state == STRING) {
-        if (byte == 7 || (string_escape && byte == '\\')) {
-            if (state == COMMAND) run_command(byte == 7);
-            state = TEXT;
+    if (t->state == COMMAND || t->state == STRING) {
+        if (byte == 7 || (t->string_escape && byte == '\\')) {
+            if (t->state == COMMAND) run_command(byte == 7);
+            t->state = TEXT;
         } else if (byte == 0x1b) {
-            string_escape = true;
+            t->string_escape = true;
             return;
-        } else if (state == COMMAND && command_len < sizeof command - 1) {
-            command[command_len++] = (char)byte;
+        } else if (t->state == COMMAND && t->command_len < sizeof t->command - 1) {
+            t->command[t->command_len++] = (char)byte;
         }
-        string_escape = false;
+        t->string_escape = false;
         return;
     }
-    if (state == CHARSET) {  // "ESC (" then a letter: which character set; '0' is line drawing
-        if (charset_slot == '(') line_drawing = byte == '0';
-        state = TEXT;
+    if (t->state == CHARSET) {  // "ESC (" then a letter: which character set; '0' is line drawing
+        if (t->charset_slot == '(') t->line_drawing = byte == '0';
+        t->state = TEXT;
         return;
     }
 
     // Control characters act at once, even in the middle of a sequence.
     if (byte < 0x20 || byte == 0x7f) {
         switch (byte) {
-        case 0x1b: state = ESCAPE; break;
+        case 0x1b: t->state = ESCAPE; break;
         case '\n': case '\v': case '\f': line_feed(); break;
-        case '\r': cur_col = 0; break;
+        case '\r': t->cur_col = 0; break;
         case '\b':
-            if (cur_col >= cols) cur_col = cols - 1;
-            if (cur_col > 0) cur_col--;
+            if (t->cur_col >= cols) t->cur_col = cols - 1;
+            if (t->cur_col > 0) t->cur_col--;
             break;
         case '\t':
-            cur_col = (cur_col / 8 + 1) * 8;
-            if (cur_col >= cols) cur_col = cols - 1;
+            t->cur_col = (t->cur_col / 8 + 1) * 8;
+            if (t->cur_col >= cols) t->cur_col = cols - 1;
             break;
-        case 0x0e: line_drawing = true; break;
-        case 0x0f: line_drawing = false; break;
+        case 0x0e: t->line_drawing = true; break;
+        case 0x0f: t->line_drawing = false; break;
         }
-        utf_more = 0;
+        t->utf_more = 0;
         return;
     }
 
-    if (state == ESCAPE) {
-        state = TEXT;
+    if (t->state == ESCAPE) {
+        t->state = TEXT;
         switch (byte) {
         case '[':
-            state = CONTROL;
-            memset(params, 0, sizeof params);
-            memset(joined, 0, sizeof joined);
-            nparams = 0;
-            marker = intermediate = 0;
+            t->state = CONTROL;
+            memset(t->params, 0, sizeof t->params);
+            memset(t->joined, 0, sizeof t->joined);
+            t->nparams = 0;
+            t->marker = t->intermediate = 0;
             break;
-        case ']': state = COMMAND; command_len = 0; string_escape = false; break;
-        case 'P': case '_': case '^': case 'X': state = STRING; string_escape = false; break;
+        case ']': t->state = COMMAND; t->command_len = 0; t->string_escape = false; break;
+        case 'P': case '_': case '^': case 'X': t->state = STRING; t->string_escape = false; break;
         case '(': case ')': case '*': case '+':  // choosing a character set: one more byte follows
-            state = CHARSET;
-            charset_slot = (char)byte;
+            t->state = CHARSET;
+            t->charset_slot = (char)byte;
             break;
         case '7': save_cursor(); break;
         case '8': restore_cursor(); break;
         case 'D': line_feed(); break;
-        case 'E': cur_col = 0; line_feed(); break;
+        case 'E': t->cur_col = 0; line_feed(); break;
         case 'M': reverse_line_feed(); break;
         case 'c':  // full reset
-            fbcon_reset_modes();
+            fbcon_reset_modes((int)(t - terms));
             for (uint32_t r = 0; r < rows; r++) erase(r, 0, cols);
-            cur_col = cur_row = 0;
+            t->cur_col = t->cur_row = 0;
             break;
         }
         return;
     }
-    if (state == CONTROL) {
+    if (t->state == CONTROL) {
         if (byte >= '0' && byte <= '9') {
-            if (!nparams) nparams = 1;
-            if (nparams <= MAX_PARAMS && params[nparams - 1] < 100000) params[nparams - 1] = params[nparams - 1] * 10 + (byte - '0');
+            if (!t->nparams) t->nparams = 1;
+            if (t->nparams <= MAX_PARAMS && t->params[t->nparams - 1] < 100000) t->params[t->nparams - 1] = t->params[t->nparams - 1] * 10 + (byte - '0');
         } else if (byte == ';' || byte == ':') {
-            if (!nparams) nparams = 1;
-            if (nparams < MAX_PARAMS) joined[nparams++] = byte == ':';
+            if (!t->nparams) t->nparams = 1;
+            if (t->nparams < MAX_PARAMS) t->joined[t->nparams++] = byte == ':';
         } else if (byte >= 0x3c && byte <= 0x3f) {
-            marker = (char)byte;
+            t->marker = (char)byte;
         } else if (byte >= 0x20 && byte <= 0x2f) {
-            intermediate = (char)byte;
+            t->intermediate = (char)byte;
         } else {
-            state = TEXT;
+            t->state = TEXT;
             if (byte >= 0x40) control_sequence((char)byte);
         }
         return;
@@ -716,14 +749,14 @@ static void put(uint8_t byte) {
 
     // Text, in UTF-8.
     if (byte < 0x80) {
-        utf_more = 0;
+        t->utf_more = 0;
         put_char(byte);
     } else if (byte >= 0xc0) {
-        utf_more = byte >= 0xf0 ? 3 : byte >= 0xe0 ? 2 : 1;
-        utf_char = byte & (0x3f >> utf_more);
-    } else if (utf_more) {
-        utf_char = utf_char << 6 | (byte & 0x3f);
-        if (!--utf_more) put_char(utf_char);
+        t->utf_more = byte >= 0xf0 ? 3 : byte >= 0xe0 ? 2 : 1;
+        t->utf_char = byte & (0x3f >> t->utf_more);
+    } else if (t->utf_more) {
+        t->utf_char = t->utf_char << 6 | (byte & 0x3f);
+        if (!--t->utf_more) put_char(t->utf_char);
     }
 }
 
@@ -755,14 +788,21 @@ void fbcon_init(struct limine_framebuffer *f) {
     // what is left.
     uint32_t cell_w = font_w * scale, cell_h = font_h * scale, margin = cell_w;
     cols = (fb->width - 2 * margin) / cell_w;
-    rows = (fb->height - 2 * margin) / cell_h;
+    rows = (fb->height - 2 * margin) / cell_h - 1;  // the last row is the status line
     if (cols > MAX_COLS) cols = MAX_COLS;
-    if (rows > MAX_ROWS) rows = MAX_ROWS;
+    if (rows > MAX_ROWS - 1) rows = MAX_ROWS - 1;
     origin_x = (uint32_t)(fb->width - cols * cell_w) / 2;
-    origin_y = (uint32_t)(fb->height - rows * cell_h) / 2;
-    for (uint32_t r = 0; r < MAX_ROWS; r++)
-        for (uint32_t c = 0; c < MAX_COLS; c++) main_screen[r][c] = alt_screen[r][c] = (cell_t){' ', DEFAULT_FG, DEFAULT_BG, 0};
-    region_top = 0, region_bottom = rows - 1;
+    origin_y = (uint32_t)(fb->height - (rows + 1) * cell_h) / 2;
+    for (int i = 0; i < FBCON_CONSOLES; i++) {
+        term_t *term = &terms[i];
+        for (uint32_t r = 0; r < MAX_ROWS; r++)
+            for (uint32_t c = 0; c < MAX_COLS; c++) term->main_screen[r][c] = term->alt_screen[r][c] = (cell_t){' ', DEFAULT_FG, DEFAULT_BG, 0};
+        term->cells = term->main_screen;
+        term->pen_fg = DEFAULT_FG, term->pen_bg = DEFAULT_BG;
+        term->region_top = 0, term->region_bottom = rows - 1;
+        term->last_char = ' ';
+    }
+    for (uint32_t c = 0; c < MAX_COLS; c++) status[c] = (cell_t){' ', DEFAULT_FG, STATUS_BG, 0};
     repaint();
 }
 
@@ -771,17 +811,67 @@ unsigned fbcon_rows(void) { return fb ? rows : 25; }
 unsigned fbcon_width(void) { return fb ? cols * font_w * scale : 640; }
 unsigned fbcon_height(void) { return fb ? rows * font_h * scale : 400; }
 
-void fbcon_write(const char *data, size_t len) {
-    if (!fb) return;
+void fbcon_write(int console, const char *data, size_t len) {
+    if (!fb || console < 0 || console >= FBCON_CONSOLES) return;
+    t = &terms[console];
     for (size_t i = 0; i < len; i++) put((uint8_t)data[i]);
+    if (console != on_screen && len) t->unseen = true;
     flush();
 }
 
 void fbcon_putc(char c) {
     if (!fb) return;
+    t = &terms[FBCON_LOG];
     if (c == '\n') put('\r');
     put((uint8_t)c);
+    if (on_screen != FBCON_LOG) t->unseen = true;
     flush();
+}
+
+void fbcon_select(int console) {
+    if (!fb || console < 0 || console >= FBCON_CONSOLES || console == on_screen) return;
+    on_screen = console;
+    terms[console].unseen = false;
+    if (visible) repaint();
+}
+
+int fbcon_selected(void) {
+    return on_screen;
+}
+
+bool fbcon_unseen(int console) {
+    return terms[console].unseen;
+}
+
+void fbcon_mark_seen(int console) {
+    terms[console].unseen = false;
+}
+
+bool fbcon_shown(void) {
+    return visible;
+}
+
+// The status line: cleared, written piece by piece, then drawn.
+void fbcon_status_clear(void) {
+    for (uint32_t c = 0; c < MAX_COLS; c++) status[c] = (cell_t){' ', DEFAULT_FG, STATUS_BG, 0};
+    status_dirty = true;
+}
+
+unsigned fbcon_status_text(unsigned col, const char *text, uint32_t fg, uint32_t bg, bool bold) {
+    for (const uint8_t *p = (const uint8_t *)text; *p && col < cols;) {
+        // UTF-8, well formed: it comes from the kernel itself.
+        uint32_t ch = *p++;
+        int more = ch >= 0xf0 ? 3 : ch >= 0xe0 ? 2 : ch >= 0xc0 ? 1 : 0;
+        if (more) ch &= 0x3f >> more;
+        while (more-- && *p) ch = ch << 6 | (*p++ & 0x3f);
+        status[col++] = (cell_t){ch, fg, bg, bold ? BOLD : 0};
+    }
+    status_dirty = true;
+    return col;
+}
+
+void fbcon_status_show(void) {
+    draw_status();
 }
 
 void fbcon_show(bool on) {

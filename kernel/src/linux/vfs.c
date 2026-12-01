@@ -472,6 +472,12 @@ void vfs_init(void) {
     add_device("/dev/urandom", DEV_RANDOM);
     add_device("/dev/tty", DEV_TTY);
     add_device("/dev/console", DEV_TTY);
+    add_device("/dev/conjure", DEV_CONTROL);
+    for (int i = 0; i < 4; i++) {
+        char path[16];
+        ksnprintf(path, sizeof path, "/dev/tty%d", i + 1);
+        add_device(path, DEV_TTY1 + i);
+    }
     vfs_set_link("/dev/stdin", "/dev/tty");
     vfs_set_link("/dev/stdout", "/dev/tty");
     vfs_set_link("/dev/stderr", "/dev/tty");
@@ -499,7 +505,7 @@ void vfs_init(void) {
     static const struct { const char *path; int which; } live[] = {
         {"/proc/self/maps", PROC_MAPS}, {"/proc/self/status", PROC_STATUS}, {"/proc/self/stat", PROC_STAT}, {"/proc/self/statm", PROC_STATM},
         {"/proc/meminfo", PROC_MEMINFO}, {"/proc/uptime", PROC_UPTIME}, {"/proc/loadavg", PROC_LOADAVG},
-        {"/proc/stat", PROC_CPU_STAT}, {"/etc/resolv.conf", PROC_RESOLV},
+        {"/proc/stat", PROC_CPU_STAT}, {"/etc/resolv.conf", PROC_RESOLV}, {"/proc/conjure", PROC_CONJURE},
     };
     for (unsigned i = 0; i < sizeof live / sizeof live[0]; i++) {
         inode_t *node = vfs_add_file(live[i].path, NULL, 0, S_IFREG | 0444, false);

@@ -13,7 +13,7 @@
 #define S_IFDIR 0040000
 #define S_IFCHR 0020000
 
-enum { DEV_NULL = 1, DEV_ZERO, DEV_FULL, DEV_RANDOM, DEV_TTY };
+enum { DEV_NULL = 1, DEV_ZERO, DEV_FULL, DEV_RANDOM, DEV_TTY, DEV_CONTROL, DEV_TTY1 = 16 };  // DEV_TTY1 and up: /dev/tty1, /dev/tty2, ...
 
 struct dir_entry;
 

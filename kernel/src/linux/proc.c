@@ -1,4 +1,5 @@
 #include "lib.h"
+#include "linux/consoles.h"
 #include "linux/process.h"
 #include "mm.h"
 #include "time.h"
@@ -52,6 +53,9 @@ inode_t *proc_snapshot(int which) {
         if (dns) n = ksnprintf(text, sizeof text, "nameserver %u.%u.%u.%u\n", dns & 0xff, dns >> 8 & 0xff, dns >> 16 & 0xff, dns >> 24);
         break;
     }
+    case PROC_CONJURE:
+        n = consoles_describe(text, sizeof text);
+        break;
     case PROC_CPU_STAT:
         n = ksnprintf(text, sizeof text, "cpu  %lu 0 0 0 0 0 0 0 0 0\ncpu0 %lu 0 0 0 0 0 0 0 0 0\nbtime 0\nprocesses %d\n",
                       uptime / 10000, uptime / 10000, processes);

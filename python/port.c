@@ -23,6 +23,8 @@
 #include "input.h"
 #include "io.h"
 #include "lib.h"
+#include "linux/consoles.h"
+#include "linux/process.h"
 #include "python.h"
 #include "time.h"
 #include "poll.h"
@@ -39,21 +41,29 @@ const char conjure_help_text[] =
     "  conjure.run('rain')    run one of them\n"
     "  conjure.ember()        play Ember, the built-in game\n"
     "  conjure.exec('ls', '/') run a Linux program\n"
-    "  open('/tmp/x', 'w')    files work as in Python; they live in memory\n"
+    "  open('/root/x', 'w')   files work as in Python; /root and /home are kept\n"
     "  conjure.run('claude')  chat with Claude; it can write programs to run here\n"
     "  help(conjure)          what the conjure module offers\n"
     "  help('modules')        everything that can be imported\n"
     "\n"
     "Ctrl-C stops a running script. Ctrl-D resets the interpreter.\n"
-    "Up and Down recall earlier lines; Tab completes names.\n";
+    "Up and Down recall earlier lines; Tab completes names.\n"
+    "Alt+F1 is the start screen, Alt+F2 Claude Code, Alt+F3 a Linux shell; this is Alt+F4.\n";
 
 // ---- console ----
 
 static void poll_if_due(void);
 
+// Waiting for a key at the prompt is where the system idles, so this is
+// also where everything else gets its turn.
 int mp_hal_stdin_rx_chr(void) {
     conjure_text_mode();
-    return console_getc();
+    for (;;) {
+        bool busy = conjure_poll();
+        int c = tty_take(CONSOLE_PYTHON);
+        if (c >= 0) return c;
+        if (!busy) cpu_pause();
+    }
 }
 
 // For sys.stdin and sys.stdout as stream objects: the console can always be
@@ -128,14 +138,20 @@ void conjure_ctrl_c_handled(void) {
     ctrl_c_was_down = ctrl_c_down();
 }
 
-void conjure_poll(void) {
+bool conjure_poll(void) {
     poll_devices();
-    bool down = ctrl_c_down();
+    tty_poll();
+    consoles_tick();
+    bool busy = linux_step();
+    // Ctrl-C interrupts Python only when it is Python that is being typed at.
+    bool down = ctrl_c_down() && fbcon_selected() == CONSOLE_PYTHON && !consoles_linux_focused();
     if (down && !ctrl_c_was_down && mp_interrupt_char == 3) {
         input_flush();  // the keystroke itself should not reach the prompt as well
+        tty_flush(CONSOLE_PYTHON);
         mp_sched_keyboard_interrupt();
     }
     ctrl_c_was_down = down;
+    return busy;
 }
 
 // Polls, but no more often than every 2 ms.
@@ -212,6 +228,7 @@ double log2(double x) {
 
 void python_main(void) {
     conjure_net_init();
+    consoles_init();
     for (;;) {
         // The stack was handed over by the bootloader; leave a margin for
         // what kmain already used and for the kernel functions Python calls.

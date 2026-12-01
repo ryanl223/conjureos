@@ -11,6 +11,3 @@ int console_getc(void);
 // The same without waiting: -1 if no key is ready. Does not service devices.
 int console_trygetc(void);
 
-// Whether the Escape key produces its character (27) or nothing. Off at
-// first; full-screen programs need it on.
-void console_escape_key(bool on);

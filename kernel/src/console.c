@@ -3,6 +3,7 @@
 #include "input.h"
 #include "io.h"
 #include "lib.h"
+#include "linux/consoles.h"
 #include "time.h"
 #include "poll.h"
 #include "serial.h"
@@ -45,11 +46,9 @@ static void numbered_key(int number, uint8_t mods) {
     emit(sequence);
 }
 
-static bool escape_key;
-
-void console_escape_key(bool on) {
-    escape_key = on;
-}
+// Function keys, Escape and Alt are passed on to Linux programs. The
+// built-in prompt's line editing would only be confused by them.
+#define escape_key consoles_linux_focused()
 
 static bool translate(uint8_t key, uint8_t mods) {
     char one[2] = {0, 0};
@@ -65,6 +64,10 @@ static bool translate(uint8_t key, uint8_t mods) {
     case 0x4b:          numbered_key(5, mods); return true;  // Page Up
     case 0x4e:          numbered_key(6, mods); return true;  // Page Down
     case 0x3a: case 0x3b: case 0x3c: case 0x3d:              // F1 to F4
+        if (mods & MOD_ALT) {                                // with Alt: show that console
+            console_switch(key - 0x3a);
+            return false;
+        }
         if (!escape_key) return false;                       // (the function keys are for Linux programs)
         if (modifier_code(mods) > 1) {
             cursor_key((char)('P' + key - 0x3a), mods);

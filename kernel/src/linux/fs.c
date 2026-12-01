@@ -5,6 +5,7 @@
 #include "heap.h"
 #include "io.h"
 #include "lib.h"
+#include "linux/consoles.h"
 #include "linux/errno.h"
 #include "linux/process.h"
 #include "mm.h"
@@ -53,6 +54,16 @@ static int user_path(uint64_t ptr, char *buf) {
         if (!(buf[i] = ((const char *)ptr)[i])) return 0;
     }
     return -ENAMETOOLONG;
+}
+
+// Which console's terminal a device file is: for /dev/tty and
+// /dev/console, the one the calling program belongs to; for /dev/tty1 and
+// so on, the one named. -1 for anything else.
+static int terminal_of(const inode_t *inode) {
+    if (!inode_is(inode, S_IFCHR)) return -1;
+    if (inode->dev == DEV_TTY) return current ? current->console : CONSOLE_PYTHON;
+    if (inode->dev >= DEV_TTY1 && inode->dev < DEV_TTY1 + CONSOLES) return inode->dev - DEV_TTY1;
+    return -1;
 }
 
 // ---- descriptors ----
@@ -360,13 +371,14 @@ int fs_poll_file(open_file_t *f) {
         if ((f->flags & O_ACCMODE) == 0) return (f->pipe->len ? IN : 0) | (f->pipe->writers ? 0 : HUP);
         return (f->pipe->len < PIPE_SIZE ? OUT : 0) | (f->pipe->readers ? 0 : ERR);
     }
-    if (inode_is(f->inode, S_IFCHR) && f->inode->dev == DEV_TTY) return (tty_readable() ? IN : 0) | OUT;
+    if (terminal_of(f->inode) >= 0) return (tty_readable(terminal_of(f->inode)) ? IN : 0) | OUT;
     return IN | OUT;
 }
 
 static int64_t device_read(inode_t *inode, void *buf, uint64_t len) {
+    if (terminal_of(inode) >= 0) return tty_read(terminal_of(inode), buf, len);
     switch (inode->dev) {
-    case DEV_TTY: return tty_read(buf, len);
+    case DEV_CONTROL: return 0;
     case DEV_ZERO: case DEV_FULL: memset(buf, 0, len); return (int64_t)len;
     case DEV_RANDOM:
         for (uint64_t i = 0; i < len;) {
@@ -380,7 +392,8 @@ static int64_t device_read(inode_t *inode, void *buf, uint64_t len) {
 }
 
 static int64_t device_write(inode_t *inode, const void *buf, uint64_t len) {
-    if (inode->dev == DEV_TTY) return tty_write(buf, len);
+    if (terminal_of(inode) >= 0) return tty_write(terminal_of(inode), buf, len);
+    if (inode->dev == DEV_CONTROL) return consoles_control(buf, len);
     if (inode->dev == DEV_FULL) return -ENOSPC;
     return (int64_t)len;
 }
@@ -401,9 +414,9 @@ static int64_t read_at(open_file_t *f, uint64_t buf, uint64_t len, uint64_t *pos
     if (f->pipe) return pipe_read(f, (uint8_t *)buf, len);
     if (inode_is(f->inode, S_IFDIR)) return -EISDIR;
     if (inode_is(f->inode, S_IFCHR)) {
-        if (f->inode->dev == DEV_TTY && (f->flags & O_NONBLOCK)) {  // a read that must not wait for typing
+        if (terminal_of(f->inode) >= 0 && (f->flags & O_NONBLOCK)) {  // a read that must not wait for typing
             tty_poll();
-            if (!tty_readable()) return -EAGAIN;
+            if (!tty_readable(terminal_of(f->inode))) return -EAGAIN;
         }
         return device_read(f->inode, (void *)buf, len);
     }
@@ -500,7 +513,9 @@ static uint64_t device_number(const inode_t *inode) {
     case DEV_FULL: return (1 << 8) | 7;
     case DEV_RANDOM: return (1 << 8) | 9;
     case DEV_TTY: return (5 << 8) | 0;
+    case DEV_CONTROL: return (10 << 8) | 200;
     }
+    if (inode->dev >= DEV_TTY1) return (4 << 8) | (uint64_t)(inode->dev - DEV_TTY1 + 1);
     return 0;
 }
 
@@ -836,7 +851,7 @@ int64_t fs_ioctl(uint64_t fd, uint64_t request, uint64_t arg) {
         *(int *)arg = (int)f->pipe->len;
         return 0;
     }
-    return inode_is(f->inode, S_IFCHR) && f->inode->dev == DEV_TTY ? tty_ioctl(request, arg) : -ENOTTY;
+    return terminal_of(f->inode) >= 0 ? tty_ioctl(terminal_of(f->inode), request, arg) : -ENOTTY;
 }
 
 int64_t fs_close_range(uint64_t first, uint64_t last, int flags) {

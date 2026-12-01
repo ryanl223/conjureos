@@ -8,6 +8,7 @@
 #include "io.h"
 #include "lib.h"
 #include "linux/errno.h"
+#include "linux/consoles.h"
 #include "linux/fs.h"
 #include "linux/store.h"
 #include "mm.h"
@@ -43,7 +44,6 @@
 
 process_t *current;
 static process_t *processes;  // every thread, oldest first
-static process_t *initial;    // the one linux_run started; orphans become its children
 static process_t *last_run;
 static bool reap_needed;      // some thread has ended and its remains are still about
 static int exe_tgid;          // whose program /proc/self/exe names at the moment
@@ -629,8 +629,19 @@ static void reap(void) {
         } else if (p->state == PROC_ZOMBIE && p->sighand) {
             thread_release(p);
             for (process_t *q = processes; q; q = q->next)
-                if (q->ppid == p->pid) q->ppid = initial->pid;
+                if (q->ppid == p->pid) q->ppid = 0;  // its children have no parent now
             signal_send(process_find(p->ppid), SIGCHLD);
+        }
+    }
+    // The record of a process that has ended is kept for its parent to
+    // collect. One with no parent left to ask is cleared away here.
+    for (process_t *p = processes; p;) {
+        process_t *parent = p->ppid ? process_find(p->ppid) : NULL;
+        if (p->state == PROC_ZOMBIE && !p->sighand && !p->watched && (!parent || parent->state == PROC_ZOMBIE)) {
+            process_free(p);
+            p = processes;
+        } else {
+            p = p->next;
         }
     }
     if (reap_needed) reap();
@@ -732,6 +743,7 @@ int64_t process_clone(struct user_regs *r, uint64_t flags, uint64_t stack, uint6
         child->ppid = parent->tgid;
     }
     child->state = PROC_RUNNABLE;
+    child->watched = false;
     child->pending = 0;
     child->vfork_done = child->restarting = child->in_sigsuspend = false;
     child->timeout_at = 0;
@@ -898,7 +910,8 @@ int64_t process_exec(struct user_regs *r, uint64_t path, uint64_t argv_ptr, uint
             if (leader != current) {
                 leader->pid = current->pid;
                 current->pid = current->tgid;
-                if (initial == leader) initial = current;
+                current->watched = leader->watched;
+                leader->watched = false;
             }
             if (current->sighand->refs > 1) {
                 sighand_t *own = kmalloc(sizeof *own);
@@ -986,7 +999,7 @@ static bool wait_over(process_t *p) {
     if (signal_deliverable(p)) return true;
     switch (p->wait) {
     case WAIT_CHILD: return has_children(p, true) || !has_children(p, false);
-    case WAIT_TTY: return tty_readable();
+    case WAIT_TTY: return tty_readable(p->console);
     case WAIT_SLEEP: return time_us() >= p->sleep_until;
     case WAIT_VFORK: {
         process_t *child = process_find(p->wait_pid);
@@ -1036,24 +1049,24 @@ void timer_interrupt(struct user_regs *r) {
     }
 }
 
-// Runs threads until the first process has exited. Returns its wait status.
-static int schedule_until_exit(void) {
-    uint64_t next_poll = 0;
-    for (;;) {
-        uint64_t now = time_us();
-        if (now >= next_poll) {
-            next_poll = now + 1000;
-            poll_devices();
-            tty_poll();
-        }
-        if (reap_needed) reap();
-        check_alarms();
-        if (initial->state == PROC_ZOMBIE) return initial->exit_status;
+bool linux_step(void) {
+    static uint8_t kernel_fpu[512] __attribute__((aligned(16)));
+    static bool stepping;
+    if (stepping || !processes) return false;
+    stepping = true;
+    if (reap_needed) reap();
+    check_alarms();
+    // One turn each for however many threads there are at this moment.
+    int turns = 0;
+    for (process_t *p = processes; p; p = p->next) turns++;
+    bool ran = false;
+    for (; turns > 0; turns--) {
         process_t *p = pick();
-        if (!p) {
-            cpu_pause();
-            continue;
-        }
+        if (!p) break;
+        // Whoever called has floating-point state of its own (the built-in
+        // Python does), which the programs must not disturb.
+        if (!ran) __asm__ volatile("fxsave %0" : "=m"(kernel_fpu));
+        ran = true;
         current = p;
         vm_activate(p->mm->pml4);
         if (signal_deliver(p)) {
@@ -1070,7 +1083,14 @@ static int schedule_until_exit(void) {
         }
         current = NULL;
         last_run = p;
+        if (reap_needed) reap();
     }
+    if (ran) {
+        vm_activate(vm_kernel());
+        __asm__ volatile("fxrstor %0" : : "m"(kernel_fpu));
+    }
+    stepping = false;
+    return ran;
 }
 
 void linux_init(void) {
@@ -1084,74 +1104,106 @@ void linux_init(void) {
     wrmsr(MSR_STAR, ((uint64_t)KERNEL_CS << 32) | ((uint64_t)KERNEL_DS << 48));
     wrmsr(MSR_LSTAR, (uint64_t)syscall_entry);
     wrmsr(MSR_SFMASK, 0x700);
+
+    // The timer runs from now on. It only ever interrupts a program in user
+    // mode: the kernel itself keeps interrupts off.
+    apic_timer_start(TIMER_HZ);
 }
 
-int linux_run(const char *name, int argc, const char *const argv[]) {
+int linux_spawn(int console, int argc, const char *const argv[], const char *directory) {
     // The environment programs start with. SHELL names bash if there is
     // one: some programs insist on it.
     static const char *env[] = {"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/root",  "USER=root",    "LOGNAME=root",
                                 "TERM=xterm-256color", "COLORTERM=truecolor", "LANG=C.UTF-8", "SHELL=/bin/sh"};
-    inode_t *bash;
-    env[sizeof env / sizeof env[0] - 1] = vfs_lookup(vfs_root(), "/bin/bash", true, &bash) == 0 ? "SHELL=/bin/bash" : "SHELL=/bin/sh";
     static char real_path[4096];
-    if (processes) return -EBUSY;
+    if (argc < 1) return -EINVAL;
+    inode_t *bash, *dir;
+    env[sizeof env / sizeof env[0] - 1] = vfs_lookup(vfs_root(), "/bin/bash", true, &bash) == 0 ? "SHELL=/bin/bash" : "SHELL=/bin/sh";
+
     char **args = kzalloc((size_t)(argc + 1) * sizeof(char *));
     for (int i = 0; i < argc; i++) args[i] = kstrdup(argv[i]);
     inode_t *program;
-    int err = find_executable(name, vfs_root(), true, &args, &argc, &program, real_path);
+    int err = find_executable(argv[0], vfs_root(), true, &args, &argc, &program, real_path);
     if (err) {
         free_strings(args, argc);
         return err;
     }
 
-    // The kernel's own floating-point state has to survive whatever the
-    // programs do with the FPU; each program starts with a clean one.
-    static uint8_t saved_fpu[512] __attribute__((aligned(16)));
-    uint32_t mxcsr = 0x1f80;
-    __asm__ volatile("fxsave %0; fninit; ldmxcsr %1" : "=m"(saved_fpu) : "m"(mxcsr));
-
-    process_t *p = initial = process_new();
+    process_t *p = process_new();
     p->tgid = p->pgid = p->sid = p->pid;
-    const char *base = strrchr(name, '/') ? strrchr(name, '/') + 1 : name;
+    p->console = console;
+    p->watched = true;
+    const char *base = strrchr(argv[0], '/') ? strrchr(argv[0], '/') + 1 : argv[0];
     for (size_t i = 0; i < sizeof p->name - 1 && base[i]; i++) p->name[i] = base[i];
     set_exe(p, real_path);
-    exe_tgid = 0;
+    // A clean floating-point state for it, without losing the caller's.
+    static uint8_t caller_fpu[512] __attribute__((aligned(16)));
+    uint32_t mxcsr = 0x1f80;
+    __asm__ volatile("fxsave %0; fninit; ldmxcsr %1" : "=m"(caller_fpu) : "m"(mxcsr));
     __asm__ volatile("fxsave %0" : "=m"(p->fpu));
+    __asm__ volatile("fxrstor %0" : : "m"(caller_fpu));
     p->mm = mm_new();
     p->sighand = kzalloc(sizeof *p->sighand);
     p->sighand->refs = 1;
-    tty_reset(p->pgid);
+    tty_reset(console, p->pgid);
     fs_files_init(p);
+    if (directory && vfs_lookup(vfs_root(), directory, true, &dir) == 0 && inode_is(dir, S_IFDIR)) {
+        vfs_release(p->files->cwd);
+        p->files->cwd = dir;
+        vfs_hold(dir);
+    }
 
     current = p;
     vm_activate(p->mm->pml4);
     err = load_program(program, argc, args, sizeof env / sizeof env[0], (char *const *)env, &p->regs);
     current = NULL;
+    vm_activate(vm_kernel());
     vfs_release(program);
     free_strings(args, argc);
-
-    int status = err;
-    if (!err) {
-        console_escape_key(true);
-        apic_timer_start(TIMER_HZ);
-        int wait_status = schedule_until_exit();
-        apic_timer_stop();
-        console_escape_key(false);
-        store_flush();
-        tty_reset(0);
-        fbcon_reset_modes();
-        if ((wait_status & 0x7f) == 2) kputc('\n');  // ended by Ctrl-C: leave the "^C" on a line of its own
-        status = (wait_status & 0x7f) ? 128 + (wait_status & 0x7f) : (wait_status >> 8) & 0xff;
+    if (err) {
+        tty_reset(console, 0);
+        thread_release(p);
+        process_free(p);
+        return err;
     }
+    return p->pid;
+}
 
-    // Whatever is left of the session goes with it.
-    vm_activate(vm_kernel());
-    while (processes) {
-        thread_release(processes);
-        process_free(processes);
+bool linux_collect(int pid, int *status) {
+    process_t *p = process_find(pid);
+    if (p && (p->state != PROC_ZOMBIE || p->sighand)) return false;  // still going, or not cleared away yet
+    if (p) {
+        int wait_status = p->exit_status;
+        *status = (wait_status & 0x7f) ? 128 + (wait_status & 0x7f) : (wait_status >> 8) & 0xff;
+        process_free(p);
+    } else {
+        *status = 255;  // gone without trace
     }
-    initial = NULL;
-    reap_needed = false;
-    __asm__ volatile("fxrstor %0" : : "m"(saved_fpu));
+    return true;
+}
+
+void linux_end_session(int session) {
+    for (process_t *p = processes; p; p = p->next)
+        if (p->sid == session && p->pid == p->tgid && p->state != PROC_ZOMBIE && p->state != PROC_DEAD) process_end(p, 9);
+    if (reap_needed) reap();
+}
+
+int linux_run(const char *name, int argc, const char *const argv[]) {
+    (void)name;
+    int pid = linux_spawn(CONSOLE_PYTHON, argc, argv, NULL), status = 0;
+    if (pid < 0) return pid;
+    for (;;) {
+        poll_devices();
+        tty_poll();
+        consoles_tick();
+        bool busy = linux_step();
+        if (linux_collect(pid, &status)) break;
+        if (!busy) cpu_pause();
+    }
+    linux_end_session(pid);
+    store_flush();
+    tty_reset(CONSOLE_PYTHON, 0);
+    fbcon_reset_modes(CONSOLE_PYTHON);
+    if (status == 128 + 2) kputc('\n');  // ended by Ctrl-C: leave the "^C" on a line of its own
     return status;
 }

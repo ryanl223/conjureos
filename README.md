@@ -3,16 +3,17 @@
 A from-scratch x86_64 operating system written in C, built as an experiment
 with two goals: play native games and vibe code on it, on real hardware.
 
-It boots straight into a Python prompt. Games can be written in C or in
-Python, and with a network connection Claude can write them for you from
-inside the OS. It also runs unmodified Linux programs, among them a shell,
-CPython and Node.js, with the aim of running Claude Code itself, which now
-starts and shows its first-run screens.
+It boots to a start screen in front of four consoles that run side by side:
+the start screen itself, Claude Code, a Linux shell, and a Python prompt
+built into the kernel. Games can be written in C or in Python. The Linux
+programs are unmodified ones (bash, git, CPython, Node.js, Claude Code)
+running on ConjureOS's own kernel; there is no Linux underneath.
 
-![The Python prompt on ConjureOS](docs/prompt.png)
-![Ember, the first game, running on ConjureOS](docs/ember.png)
-![A Linux shell running on ConjureOS](docs/shell.png)
+![The start screen](docs/start.png)
 ![Claude Code's first-run screen on ConjureOS](docs/claude-code.png)
+![A Linux shell running on ConjureOS](docs/shell.png)
+![The built-in Python prompt](docs/prompt.png)
+![Ember, the first game, running on ConjureOS](docs/ember.png)
 
 ## Status
 
@@ -36,6 +37,13 @@ What works today:
   Terminus lacks, across Unicode's first two planes. Lines, blocks, shading
   and a few markers the console draws itself, so that boxes join exactly
   and shading is a flat tint at any size.
+- Four consoles, each a terminal of its own, switched with Alt+F1 to
+  Alt+F4. Programs on the ones out of sight keep running. A status line
+  along the bottom names them, marks any that has written something since
+  it was last looked at, and shows the network, how much of the data disk
+  is used, and the time.
+- A start screen on the first console: an ordinary Python program
+  ([`apps/home.py`](apps/home.py)) that can be replaced with one of your own.
 - USB: its own xHCI host controller driver, hub support and a keyboard
   driver. There is no PS/2 code at all; the target machine has no PS/2 port.
 - Graphics: a 640x400 canvas scaled up to whatever framebuffer the firmware
@@ -107,8 +115,15 @@ Known gaps:
   shared mapping of a file are not written back to it. Stopping a job with Ctrl-Z is not implemented, `ps` and `top`
   show nothing because `/proc` has no entries for individual processes, and
   a bad pointer passed to a system call ends the program instead of returning
-  an error. Linux programs run only while `conjure.exec` is waiting: when
-  the program it started exits, any others left behind are ended too.
+  an error. When the program a console started exits, any others it left
+  behind are ended too. There is one processor core in use, shared in turn
+  by the Linux programs and the built-in Python, so a busy program on one
+  console slows a game on another.
+- The consoles keep no history: what scrolls off the top is gone. There
+  are four, each with a fixed purpose. The time zone is fixed when the
+  image is built (the build machine's, or `make run TIME_ZONE=Europe/Lisbon`),
+  and there is no settings screen yet to change that or the size of the
+  text.
 - No sound. Storage works only on the virtual machine's disk: there is no
   NVMe or USB storage driver yet, so on real hardware nothing would be
   saved. Only `/root` and `/home` are kept, and everything in them is also
@@ -148,9 +163,9 @@ file, taking only the room that has been written to; delete it to start
 afresh. Changes reach it within a second, or at once when a program asks
 (`sync`, `fsync`).
 
-The terminal `make run` was started from is a second console, over the
-virtual machine's serial port: it shows what the screen shows, and what is
-typed or pasted there reaches ConjureOS as typing. That is the way to copy
+The terminal `make run` was started from is a second way in, over the
+virtual machine's serial port: it shows what the console on the screen
+shows, and what is typed or pasted there reaches that console as typing. That is the way to copy
 a link out of the machine or paste text into it. (Ctrl-C in that terminal
 stops QEMU.)
 
@@ -170,7 +185,31 @@ port.
 
 ## Using it
 
-At the `>>>` prompt:
+The machine comes up on the start screen. The arrow keys and Enter open
+what is listed there, and these keys work everywhere:
+
+| Keys | Console |
+|---|---|
+| Alt+F1 | The start screen |
+| Alt+F2 | Claude Code (if it was built in, see below) |
+| Alt+F3 | A Linux shell: bash, with git and the usual tools |
+| Alt+F4 | The Python prompt built into the kernel, where the kernel's own messages also appear |
+
+A console's program is started the first time the console is shown, keeps
+running while another is on the screen, and is started afresh the next time
+if it has ended; leaving one (`exit` in the shell, say) returns to the
+start screen. While a game has the whole screen the keys do nothing.
+
+The start screen is [`apps/home.py`](apps/home.py), run by CPython. Copy it
+to `/root/.config/conjure/home.py` and that copy is run instead, so it can
+be changed from inside (by you or by Claude Code) and the change is kept. A
+copy that fails as soon as it starts is set aside for the built-in one. Two
+files are all that connect it to the kernel: `/proc/conjure` says what
+there is to know (consoles, network address, storage, memory), and lines
+written to `/dev/conjure` ask for things: `switch 3` shows a console, and
+`python conjure.ember()` types a line at the Python prompt and shows that.
+
+At the `>>>` prompt on the fourth console:
 
 ```python
 >>> help()                 # what there is to do
@@ -180,8 +219,9 @@ At the `>>>` prompt:
 >>> conjure.ember()        # the built-in game, written in C
 >>> conjure.run('claude')  # chat with Claude (needs an API key, see below)
 >>> conjure.exec('ls', '-l', '/')   # run a Linux program; returns its exit status
->>> conjure.exec('sh')              # a Linux shell; "exit" comes back here
->>> open('/tmp/note', 'w').write('hi')  # files, as in Python
+>>> conjure.exec('sh')              # a Linux shell on this console; "exit" comes back here
+>>> conjure.console(1)              # show another console
+>>> open('/root/note', 'w').write('hi')  # files, as in Python
 ```
 
 Ctrl-C stops a running script and Ctrl-D resets the interpreter.
@@ -274,10 +314,7 @@ memory (`CLAUDE_CODE=/path/to/claude` names a different copy):
 make run CLAUDE_CODE=1
 ```
 
-```python
->>> conjure.exec('claude', '--version')
->>> conjure.exec('claude')
-```
+It is then the first entry on the start screen, and Alt+F2 from anywhere.
 
 Only the program is copied; settings and sign-in from the build machine
 are not. What Claude Code saves under `/root` stays on the data disk. Its
@@ -313,8 +350,9 @@ example in about fifty lines. The `conjure` module is small:
 | `files()`, `read(name)` | List the files from the boot volume; read a file as bytes |
 | `columns()` | Width of the text console in characters |
 | `listdir(path)`, `mkdir(path)`, `remove(path)` | Directories and deleting; `open()` is Python's own |
-| `exec(name, *args)` | Run a Linux program; returns its exit status |
+| `exec(name, *args)` | Run a Linux program on this console and wait for it; returns its exit status |
 | `trace(on)` | Log the system calls Linux programs make to the serial port |
+| `console(n)` | Show console `n`, 1 to 4 |
 
 For the network, [`https.py`](python/scripts/https.py) is a small HTTPS client
 (`https.request(method, host, path, headers, body)`), and `socket` and `tls`
@@ -329,9 +367,10 @@ are there for anything lower-level.
 | `kernel/src/net/` | Network card driver |
 | `kernel/src/block/` | Disks: the block-device interface and the virtio disk driver |
 | `kernel/src/arch/` | Segments, the timer interrupt, and the entry to and exit from user mode |
-| `kernel/src/linux/` | Linux compatibility: processes, threads and the scheduler, the program loader, system calls, signals, futexes, the terminal, the filesystem and what of it is kept on disk, event queues and sockets |
+| `kernel/src/linux/` | Linux compatibility: processes, threads and the scheduler, the program loader, system calls, signals, futexes, the terminals and the consoles they belong to, the filesystem and what of it is kept on disk, event queues and sockets |
 | `kernel/src/game/` | Ember |
 | `user/` | Linux test programs |
+| `apps/` | Programs of the system's own, run by CPython: the start screen |
 | `python/` | The MicroPython port: configuration, glue for the console, network and TLS, the `conjure` module, and the kernel's TCP and UDP endpoints (`ksock.c`, built with the network stack) |
 | `python/scripts/` | Python scripts that end up on the boot volume |
 | `libc/` | The small C library ported code is built against |
@@ -358,6 +397,9 @@ ConjureOS itself:
    machine's disk.
 6. Claude Code. It signs in and holds a conversation; next is getting all
    of its tools working, starting with the shell.
+7. The interface: ~~consoles side by side, a status line and a start
+   screen~~ (done), then a settings screen (time zone, text size, what
+   starts at boot) and scrolling back through a console's history.
 
 Alongside it:
 
