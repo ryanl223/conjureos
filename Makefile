@@ -51,6 +51,20 @@ PYLIB  := $(BUILD)/python/libmicropython.a
 SCRIPTS := $(wildcard python/scripts/*.py)
 CA_BUNDLE := /etc/ssl/certs/ca-certificates.crt
 
+# Claude Code. "make run CLAUDE_CODE=1" adds the copy installed on this
+# machine to the root filesystem image, as /usr/bin/claude, and gives the
+# virtual machine the memory it needs; CLAUDE_CODE=/path/to/claude names
+# another copy. Only the program is taken, not its settings or sign-in.
+CLAUDE_CODE ?=
+QEMU_MEMORY ?= $(if $(CLAUDE_CODE),6144,2048)
+ifneq ($(CLAUDE_CODE),)
+CLAUDE_BINARY := $(if $(filter 1 yes,$(CLAUDE_CODE)),$(shell readlink -f "$$(command -v claude)" 2>/dev/null),$(CLAUDE_CODE))
+ifeq ($(wildcard $(CLAUDE_BINARY)),)
+$(error CLAUDE_CODE is set but no Claude Code program was found; give its path, as in CLAUDE_CODE=/path/to/claude)
+endif
+CLAUDE_MAP := $(CLAUDE_BINARY)=/usr/bin/claude
+endif
+
 # Where /root and /home are kept between runs. It lives outside build/ so
 # that cleaning up does not take your files with it; delete it to start
 # afresh.
@@ -76,7 +90,7 @@ OBJS := $(patsubst %,$(BUILD)/obj/%.o,$(basename $(SRCS)))
 # behind QEMU's built-in NAT, which needs no setup on the host. The disk is
 # attached as virtio because the firmware (OVMF) intermittently stalls for
 # half a minute before booting from an emulated SATA, NVMe or USB disk here.
-QEMU_FLAGS := -M q35,i8042=off -enable-kvm -cpu host -m 2048 \
+QEMU_FLAGS := -M q35,i8042=off -enable-kvm -cpu host -m $(QEMU_MEMORY) \
     -drive if=pflash,unit=0,format=raw,readonly=on,file=$(OVMF_CODE) \
     -drive if=pflash,unit=1,format=raw,file=$(BUILD)/ovmf_vars.fd \
     -drive if=none,id=disk,format=raw,file=$(IMAGE) -device virtio-blk-pci,drive=disk,bootindex=0 \
@@ -118,7 +132,7 @@ PYTHON_STDLIB := $(if $(HOST_PYTHON),$(shell python3 -c 'import sysconfig; print
 ROOT_PROGRAMS ?=
 ROOT_TREES    ?=
 ROOT_MAPS     ?=
-ROOT_ARGS     := $(foreach p,$(DYN_PROGS),--map $(BUILD)/user/$(p)=/usr/bin/$(p)) $(foreach m,$(ROOT_MAPS),--map $(m)) \
+ROOT_ARGS     := $(foreach p,$(DYN_PROGS),--map $(BUILD)/user/$(p)=/usr/bin/$(p)) $(foreach m,$(ROOT_MAPS) $(CLAUDE_MAP),--map $(m)) \
     $(foreach p,$(HOST_PYTHON) $(ROOT_PROGRAMS),--program $(p)) \
     $(if $(PYTHON_STDLIB),--tree $(PYTHON_STDLIB)) $(foreach t,$(ROOT_TREES),--tree $(t)) \
     $(foreach t,test idlelib tkinter turtledemo ensurepip pydoc_data,--exclude '$(PYTHON_STDLIB)/$(t)') \

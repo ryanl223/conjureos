@@ -164,11 +164,15 @@ def main():
             sys.exit("mkroot: no such program: " + path)
         image.add(path)
     for path in args.tree:
+        if not os.path.isdir(path):
+            sys.exit("mkroot: no such directory: " + path)
         image.add_tree(path)
     for path in args.file:
         image.add(path, deps=False)
     for pair in args.map:
-        src, dst = pair.split("=", 1)
+        src, _, dst = pair.partition("=")
+        if not dst.startswith("/") or not os.path.isfile(src):
+            sys.exit("mkroot: --map wants SOURCE=/path/in/image with a file as the source, not: " + pair)
         image.add(src, dst)
     count, size = image.write(args.out)
     print("mkroot: %s: %d entries, %.1f MiB" % (args.out, count, size / 2**20))

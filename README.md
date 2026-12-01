@@ -255,10 +255,12 @@ make run ROOT_PROGRAMS=/usr/bin/node ROOT_TREES=/usr/share/nodejs
 >>> conjure.exec('node', '-e', 'fetch("https://example.org").then(r => console.log(r.status))')
 ```
 
-Claude Code is a single file, wherever its installer put it:
+Claude Code has a switch of its own, which adds the copy installed on the
+build machine as `/usr/bin/claude` and gives the virtual machine 6 GB of
+memory (`CLAUDE_CODE=/path/to/claude` names a different copy):
 
 ```
-make run ROOT_MAPS="$(readlink -f "$(command -v claude)")=/usr/bin/claude" QEMU_EXTRA="-m 6144"
+make run CLAUDE_CODE=1
 ```
 
 ```python
