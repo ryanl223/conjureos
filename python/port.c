@@ -11,6 +11,7 @@
 #include "py/mperrno.h"
 #include "py/mphal.h"
 #include "py/runtime.h"
+#include "py/stream.h"
 #include "shared/runtime/gchelper.h"
 #include "shared/runtime/interrupt_char.h"
 #include "shared/runtime/pyexec.h"
@@ -18,12 +19,13 @@
 #include "boot.h"
 #include "conjure.h"
 #include "console.h"
+#include "cpu.h"
 #include "input.h"
 #include "io.h"
 #include "lib.h"
 #include "python.h"
 #include "time.h"
-#include "usb/xhci.h"
+#include "poll.h"
 
 extern const mp_obj_module_t conjure_module;
 
@@ -36,6 +38,7 @@ const char conjure_help_text[] =
     "  conjure.scripts()      list the Python scripts on the boot volume\n"
     "  conjure.run('rain')    run one of them\n"
     "  conjure.ember()        play Ember, the built-in game\n"
+    "  conjure.run('claude')  chat with Claude; it can write programs to run here\n"
     "  help(conjure)          what the conjure module offers\n"
     "  help('modules')        everything that can be imported\n"
     "\n"
@@ -49,6 +52,12 @@ static void poll_if_due(void);
 int mp_hal_stdin_rx_chr(void) {
     conjure_text_mode();
     return console_getc();
+}
+
+// For sys.stdin and sys.stdout as stream objects: the console can always be
+// written to; whether a key is waiting is not something it can tell yet.
+uintptr_t mp_hal_stdio_poll(uintptr_t poll_flags) {
+    return poll_flags & MP_STREAM_POLL_WR;
 }
 
 mp_uint_t mp_hal_stdout_tx_strn(const char *str, size_t len) {
@@ -78,15 +87,36 @@ void mp_hal_delay_us(mp_uint_t us) {
     udelay(us);
 }
 
+// What blocking operations (a socket waiting for data, say) call between
+// checks: keep the devices serviced, and do not spin flat out.
+void conjure_wait(void) {
+    conjure_poll();
+    cpu_pause();
+}
+
 uint32_t conjure_random_seed(void) {
     return (uint32_t)rdtsc();
+}
+
+void mp_hal_get_random(size_t n, uint8_t *buf) {
+    static bool warned;
+    for (size_t done = 0; done < n;) {
+        uint64_t r;
+        if (!cpu_random(&r)) {
+            // Better than nothing, but not what keys should be made from.
+            if (!warned) kprintf("random: this CPU has no RDRAND; falling back to weak randomness\n");
+            warned = true;
+            r = rdtsc() * 0x9e3779b97f4a7c15ULL;
+        }
+        for (int i = 0; i < 8 && done < n; i++) buf[done++] = r >> (8 * i);
+    }
 }
 
 // ---- keeping the machine alive while Python runs ----
 
 void conjure_poll(void) {
     static bool was_down;
-    xhci_poll();
+    poll_devices();
     bool down = (input_key_down(KEY_LCTRL) || input_key_down(KEY_RCTRL)) && input_key_down(KEY_A + 2);
     if (down && !was_down && mp_interrupt_char == 3) {
         input_flush();  // the keystroke itself should not reach the prompt as well
@@ -178,6 +208,7 @@ MP_DEFINE_CONST_FUN_OBJ_KW(mp_builtin_open_obj, 1, conjure_open);
 // ---- entry ----
 
 void python_main(void) {
+    conjure_net_init();
     for (;;) {
         // The stack was handed over by the bootloader; leave a margin for
         // what kmain already used and for the kernel functions Python calls.

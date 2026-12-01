@@ -123,6 +123,10 @@ void fbcon_init(struct limine_framebuffer *f) {
     clear_screen();
 }
 
+unsigned fbcon_columns(void) {
+    return fb ? cols : 80;
+}
+
 void fbcon_putc(char c) {
     if (!fb) return;
     draw_cursor(false);

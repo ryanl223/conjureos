@@ -1,7 +1,7 @@
 #include "frame.h"
 #include "io.h"
 #include "time.h"
-#include "usb/xhci.h"
+#include "poll.h"
 
 #define FRAME_US (1000000 / 60)
 
@@ -14,7 +14,7 @@ void frame_wait(void) {
     if (!next_frame || now > next_frame + 5 * FRAME_US) next_frame = now;
     next_frame += FRAME_US;
     do {
-        xhci_poll();
+        poll_devices();
         cpu_pause();
     } while (time_us() < next_frame);
 }

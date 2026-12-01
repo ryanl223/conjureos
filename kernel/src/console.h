@@ -4,5 +4,5 @@
 // Backspace is 127, as on a serial terminal; arrows, Home, End and Delete
 // arrive as VT100 escape sequences, one byte per call; Ctrl with a letter
 // gives the control code. Keys held down repeat. Devices are kept serviced
-// while waiting.
+// while waiting (poll_devices).
 int console_getc(void);

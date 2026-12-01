@@ -3,7 +3,7 @@
 #include "io.h"
 #include "lib.h"
 #include "time.h"
-#include "usb/xhci.h"
+#include "poll.h"
 
 #define REPEAT_DELAY_US 400000
 #define REPEAT_EVERY_US 33000
@@ -44,7 +44,7 @@ static bool translate(uint8_t key, uint8_t mods) {
 int console_getc(void) {
     for (;;) {
         if (next < npending) return (unsigned char)pending[next++];
-        xhci_poll();
+        poll_devices();
         key_event_t ev;
         if (input_pop(&ev)) {
             if (!ev.pressed) {

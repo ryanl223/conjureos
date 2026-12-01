@@ -1,6 +1,6 @@
 # Build and run ConjureOS.
 #
-#   make            build build/esp, a complete UEFI boot tree
+#   make            build build/conjureos.img, a bootable disk image
 #   make run        boot it in QEMU (UEFI firmware, KVM, USB keyboard on xHCI)
 #   make clean      remove build output (keeps the downloaded bootloader)
 #   make distclean  remove everything under build/
@@ -8,8 +8,10 @@
 # Needs gcc, make, python3 and curl to build, and QEMU with OVMF to run. The
 # bootloader (Limine) and MicroPython are downloaded at pinned versions.
 #
-# Real hardware: copy the contents of build/esp onto a FAT32 USB stick and
-# boot it from the firmware boot menu (Secure Boot must be off).
+# Real hardware: write build/conjureos.img to a USB stick (for example with
+# "sudo dd if=build/conjureos.img of=/dev/sdX bs=4M", where sdX is the stick),
+# or copy the contents of build/esp onto a FAT32 stick. Then boot it from the
+# firmware boot menu (Secure Boot must be off).
 
 LIMINE_VERSION := v12.11.3
 LIMINE_SHA256  := 1bd3116e73f58024abd4b288e6045aa5b2b74a3be5326820c7b06a0a9a6d30e6
@@ -19,15 +21,29 @@ MICROPYTHON_VERSION := 1.29.0
 MICROPYTHON_SHA256  := 8072f6ad42c0e3bbfca88ed09bf8f1106ce207a39129af920f70081b8f2fe286
 MICROPYTHON_URL     := https://github.com/micropython/micropython/archive/refs/tags/v$(MICROPYTHON_VERSION).tar.gz
 
+# The network stack and the TLS library, at the commits MicroPython
+# $(MICROPYTHON_VERSION) is tested with (lwIP 2.2.1, Mbed TLS 3.6.6).
+LWIP_COMMIT := 77dcd25a72509eb83f72b033d219b1d40cd8eb95
+LWIP_SHA256 := 85a09ebe68c260d4876e800220588e5a0b624266c994cc25da978210c2813f14
+LWIP_URL    := https://github.com/lwip-tcpip/lwip/archive/$(LWIP_COMMIT).tar.gz
+
+MBEDTLS_COMMIT := 0bebf8b8c7f07abe3571ded48a11aa907a1ffb20
+MBEDTLS_SHA256 := 61ac65f6362f898677b2a4cf2a769b41e4aee0985cb45f046d3b719388e5be59
+MBEDTLS_URL    := https://github.com/Mbed-TLS/mbedtls/archive/$(MBEDTLS_COMMIT).tar.gz
+
 CC     := gcc
 QEMU   := qemu-system-x86_64
 BUILD  := build
 KERNEL := $(BUILD)/conjure.elf
 ESP    := $(BUILD)/esp
+IMAGE  := $(BUILD)/conjureos.img
 LIMINE := $(BUILD)/deps/limine-binary
 MICROPYTHON := $(BUILD)/deps/micropython-$(MICROPYTHON_VERSION)
 PYLIB  := $(BUILD)/python/libmicropython.a
+# Python scripts, plus the host's list of trusted certificate authorities,
+# which TLS connections are checked against.
 SCRIPTS := $(wildcard python/scripts/*.py)
+CA_BUNDLE := /etc/ssl/certs/ca-certificates.crt
 
 OVMF_CODE := /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS := /usr/share/OVMF/OVMF_VARS_4M.fd
@@ -45,18 +61,40 @@ SRCS := $(shell find kernel/src libc/src -name '*.c' | sort)
 OBJS := $(SRCS:%.c=$(BUILD)/obj/%.o)
 
 # q35 without the PS/2 controller, like the real board: the only keyboard is
-# a USB one behind the xHCI controller.
-QEMU_FLAGS := -M q35,i8042=off -enable-kvm -cpu host -m 512 -net none \
+# a USB one behind the xHCI controller. The network card is an Intel e1000
+# behind QEMU's built-in NAT, which needs no setup on the host. The disk is
+# attached as virtio because the firmware (OVMF) intermittently stalls for
+# half a minute before booting from an emulated SATA, NVMe or USB disk here.
+QEMU_FLAGS := -M q35,i8042=off -enable-kvm -cpu host -m 512 \
     -drive if=pflash,unit=0,format=raw,readonly=on,file=$(OVMF_CODE) \
     -drive if=pflash,unit=1,format=raw,file=$(BUILD)/ovmf_vars.fd \
-    -drive format=raw,file=fat:rw:$(ESP) \
+    -drive if=none,id=disk,format=raw,file=$(IMAGE) -device virtio-blk-pci,drive=disk \
     -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 \
+    -netdev user,id=net0 -device e1000,netdev=net0 \
     -serial stdio
 
-ESP_SCRIPTS := $(SCRIPTS:python/scripts/%=$(ESP)/boot/py/%)
+ESP_SCRIPTS := $(SCRIPTS:python/scripts/%=$(ESP)/boot/py/%) $(ESP)/boot/py/ca-certificates.crt
+BOOT_FILES  := $(notdir $(SCRIPTS)) ca-certificates.crt
+
+# The Claude client reads an Anthropic API key from the boot volume. It is
+# taken from the ANTHROPIC_API_KEY environment variable, or else from
+# local/anthropic-api-key.txt; local/ is not tracked by git. Note that the key
+# ends up in plain text in build/esp, and on any USB stick made from it.
+API_KEY_FILE := $(ESP)/boot/py/anthropic-api-key.txt
+ifneq ($(strip $(ANTHROPIC_API_KEY))$(wildcard local/anthropic-api-key.txt),)
+ESP_SCRIPTS += $(API_KEY_FILE)
+BOOT_FILES  += anthropic-api-key.txt
+endif
 
 .PHONY: all run clean distclean FORCE
-all: $(ESP)/boot/conjure.elf $(ESP)/boot/limine/limine.conf $(ESP)/EFI/BOOT/BOOTX64.EFI $(ESP_SCRIPTS)
+ESP_FILES = $(ESP)/boot/conjure.elf $(ESP)/boot/limine/limine.conf $(ESP)/EFI/BOOT/BOOTX64.EFI $(ESP_SCRIPTS)
+
+all: $(IMAGE)
+
+# The boot tree as a disk image: one FAT32 partition, which QEMU boots from
+# and which can be written to a USB stick.
+$(IMAGE): $(ESP_FILES) remove-stale-key tools/mkimage.py
+	python3 tools/mkimage.py $(ESP) $@
 
 run: all $(BUILD)/ovmf_vars.fd
 	$(QEMU) $(QEMU_FLAGS) $(QEMU_EXTRA)
@@ -69,7 +107,7 @@ $(KERNEL): $(OBJS) $(PYLIB) kernel/linker.lds
 	$(CC) $(LDFLAGS) $(OBJS) $(PYLIB) -o $@
 
 # MicroPython's build system tracks its own dependencies, so always ask it.
-$(PYLIB): FORCE $(MICROPYTHON)/py/mkenv.mk
+$(PYLIB): FORCE $(MICROPYTHON)/py/mkenv.mk $(MICROPYTHON)/lib/lwip/src/core/init.c $(MICROPYTHON)/lib/mbedtls/library/ssl_tls.c
 	$(MAKE) -C python MICROPYTHON_TOP=$(abspath $(MICROPYTHON)) BUILD=$(abspath $(BUILD)/python) lib
 
 $(MICROPYTHON)/py/mkenv.mk:
@@ -83,16 +121,31 @@ $(ESP)/boot/conjure.elf: $(KERNEL)
 	@mkdir -p $(dir $@)
 	cp $< $@
 
-# The bootloader loads each Python script next to the kernel; it has to be
-# told about every file by name.
-$(ESP)/boot/limine/limine.conf: limine.conf $(SCRIPTS) Makefile
+# The bootloader loads each of these files next to the kernel; it has to be
+# told about every one by name.
+$(ESP)/boot/limine/limine.conf: limine.conf $(SCRIPTS) Makefile FORCE
 	@mkdir -p $(dir $@)
 	cp $< $@
-	for f in $(notdir $(SCRIPTS)); do echo "    module_path: boot():/boot/py/$$f" >> $@; done
+	@for f in $(BOOT_FILES); do echo "    module_path: boot():/boot/py/$$f" >> $@; done
 
 $(ESP)/boot/py/%: python/scripts/%
 	@mkdir -p $(dir $@)
 	cp $< $@
+
+$(ESP)/boot/py/ca-certificates.crt: $(CA_BUNDLE)
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+# Written afresh every build, and quietly: the key must not appear in the
+# build output. A key left over from an earlier build is removed when none
+# is configured any more.
+$(API_KEY_FILE): FORCE
+	@mkdir -p $(dir $@)
+	@if [ -n "$$ANTHROPIC_API_KEY" ]; then printf '%s' "$$ANTHROPIC_API_KEY" > $@; else cp local/anthropic-api-key.txt $@; fi
+
+.PHONY: remove-stale-key
+remove-stale-key:
+	@$(if $(filter $(API_KEY_FILE),$(ESP_SCRIPTS)),true,rm -f $(API_KEY_FILE))
 
 $(ESP)/EFI/BOOT/BOOTX64.EFI: $(LIMINE)/BOOTX64.EFI
 	@mkdir -p $(dir $@)
@@ -105,12 +158,26 @@ $(LIMINE)/BOOTX64.EFI:
 	tar -xzf $(BUILD)/deps/limine-binary.tar.gz -C $(BUILD)/deps
 	touch $@
 
+$(MICROPYTHON)/lib/lwip/src/core/init.c: $(MICROPYTHON)/py/mkenv.mk
+	curl -fsSL -o $(BUILD)/deps/lwip.tar.gz $(LWIP_URL)
+	echo "$(LWIP_SHA256)  $(BUILD)/deps/lwip.tar.gz" | sha256sum -c -
+	mkdir -p $(MICROPYTHON)/lib/lwip
+	tar -xzf $(BUILD)/deps/lwip.tar.gz -C $(MICROPYTHON)/lib/lwip --strip-components=1
+	touch $@
+
+$(MICROPYTHON)/lib/mbedtls/library/ssl_tls.c: $(MICROPYTHON)/py/mkenv.mk
+	curl -fsSL -o $(BUILD)/deps/mbedtls.tar.gz $(MBEDTLS_URL)
+	echo "$(MBEDTLS_SHA256)  $(BUILD)/deps/mbedtls.tar.gz" | sha256sum -c -
+	mkdir -p $(MICROPYTHON)/lib/mbedtls
+	tar -xzf $(BUILD)/deps/mbedtls.tar.gz -C $(MICROPYTHON)/lib/mbedtls --strip-components=1
+	touch $@
+
 $(BUILD)/ovmf_vars.fd: $(OVMF_VARS)
 	@mkdir -p $(BUILD)
 	cp $< $@
 
 clean:
-	rm -rf $(BUILD)/obj $(BUILD)/python $(KERNEL) $(ESP)
+	rm -rf $(BUILD)/obj $(BUILD)/python $(KERNEL) $(ESP) $(IMAGE)
 
 distclean:
 	rm -rf $(BUILD)

@@ -69,6 +69,7 @@ static mp_obj_t conjure_flip(void) {
     }
     gfx_present();
     frame_wait();
+    input_next_frame();  // taps since the last flip become visible to key()
     conjure_poll();
     mp_handle_pending(true);
     return mp_const_none;
@@ -98,9 +99,11 @@ static uint8_t key_code(mp_obj_t key) {
     mp_raise_ValueError(MP_ERROR_TEXT("no such key"));
 }
 
-// key(k): is this key held down right now?
+// key(k): is this key held down, or did it go down during the last frame?
+// (So a tap shorter than a frame still counts, once.)
 static mp_obj_t conjure_key(mp_obj_t key) {
-    return mp_obj_new_bool(input_key_down(key_code(key)));
+    uint8_t code = key_code(key);
+    return mp_obj_new_bool(input_key_down(code) || input_key_tapped(code));
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(conjure_key_obj, conjure_key);
 
@@ -132,6 +135,33 @@ static mp_obj_t conjure_scripts(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(conjure_scripts_obj, conjure_scripts);
 
+// read(name): the contents of a file on the boot volume, as bytes.
+static mp_obj_t conjure_read(mp_obj_t name_in) {
+    const char *name = mp_obj_str_get_str(name_in);
+    for (unsigned i = 0; i < boot_file_count(); i++) {
+        if (strcmp(boot_file_name(i), name) != 0) continue;
+        uint64_t size;
+        const void *data = boot_file_data(i, &size);
+        return mp_obj_new_bytes(data, size);
+    }
+    mp_raise_OSError(MP_ENOENT);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(conjure_read_obj, conjure_read);
+
+// files(): names of everything on the boot volume that read() can open.
+static mp_obj_t conjure_files(void) {
+    mp_obj_t list = mp_obj_new_list(0, NULL);
+    for (unsigned i = 0; i < boot_file_count(); i++) mp_obj_list_append(list, mp_obj_new_str_from_cstr(boot_file_name(i)));
+    return list;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(conjure_files_obj, conjure_files);
+
+// columns(): how many characters fit on a line of the text console.
+static mp_obj_t conjure_columns(void) {
+    return MP_OBJ_NEW_SMALL_INT(fbcon_columns());
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(conjure_columns_obj, conjure_columns);
+
 // run(name): run a script from the boot volume, afresh each time.
 static mp_obj_t conjure_run(mp_obj_t name_in) {
     size_t len;
@@ -162,6 +192,8 @@ static mp_obj_t conjure_ember(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(conjure_ember_obj, conjure_ember);
 
+MP_DECLARE_CONST_FUN_OBJ_0(conjure_net_obj);  // net.c
+
 static const mp_rom_map_elem_t conjure_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_conjure)},
     {MP_ROM_QSTR(MP_QSTR_WIDTH), MP_ROM_INT(GFX_W)},
@@ -176,7 +208,11 @@ static const mp_rom_map_elem_t conjure_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_rgb), MP_ROM_PTR(&conjure_rgb_obj)},
     {MP_ROM_QSTR(MP_QSTR_scripts), MP_ROM_PTR(&conjure_scripts_obj)},
     {MP_ROM_QSTR(MP_QSTR_run), MP_ROM_PTR(&conjure_run_obj)},
+    {MP_ROM_QSTR(MP_QSTR_read), MP_ROM_PTR(&conjure_read_obj)},
+    {MP_ROM_QSTR(MP_QSTR_files), MP_ROM_PTR(&conjure_files_obj)},
+    {MP_ROM_QSTR(MP_QSTR_columns), MP_ROM_PTR(&conjure_columns_obj)},
     {MP_ROM_QSTR(MP_QSTR_ember), MP_ROM_PTR(&conjure_ember_obj)},
+    {MP_ROM_QSTR(MP_QSTR_net), MP_ROM_PTR(&conjure_net_obj)},
     {MP_ROM_QSTR(MP_QSTR_KEY_UP), MP_ROM_INT(KEY_UP)},
     {MP_ROM_QSTR(MP_QSTR_KEY_DOWN), MP_ROM_INT(KEY_DOWN)},
     {MP_ROM_QSTR(MP_QSTR_KEY_LEFT), MP_ROM_INT(KEY_LEFT)},

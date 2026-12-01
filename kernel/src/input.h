@@ -28,6 +28,12 @@ void input_key(uint8_t key, bool pressed);
 // For games: is this key held right now?
 bool input_key_down(uint8_t key);
 
+// A loop that only samples input_key_down() once a frame would miss a tap
+// shorter than a frame. Call input_next_frame() once per frame; then
+// input_key_tapped() says whether the key went down during the frame before.
+bool input_key_tapped(uint8_t key);
+void input_next_frame(void);
+
 // For text: the next press or release in order; false when there is none.
 bool input_pop(key_event_t *ev);
 

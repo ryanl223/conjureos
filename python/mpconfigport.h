@@ -9,7 +9,6 @@
 #define MICROPY_PY_OS               (0)
 #define MICROPY_PY_SELECT           (0)
 #define MICROPY_PY_ASYNCIO          (0)
-#define MICROPY_PY_SYS_STDFILES     (0)
 #define MICROPY_PY_SYS_STDIO_BUFFER (0)
 
 #define MICROPY_ENABLE_GC           (1)
@@ -36,6 +35,18 @@ uint32_t conjure_random_seed(void);
 // lets Ctrl-C stop a script that never returns to the prompt.
 void conjure_vm_hook(void);
 #define MICROPY_VM_HOOK_LOOP conjure_vm_hook();
+
+void conjure_wait(void);
+#define MICROPY_INTERNAL_WFE(timeout_ms) conjure_wait()
+
+// Networking: the lwIP stack gives Python its socket module.
+#define MICROPY_PY_NETWORK                  (1)
+#define MICROPY_PY_NETWORK_HOSTNAME_DEFAULT "conjureos"
+#define MICROPY_PY_SOCKET                   (1)
+
+// TLS: Mbed TLS allocates from the Python heap, in blocks the collector
+// must not move or free behind its back.
+#define MICROPY_TRACKED_ALLOC               (1)
 
 extern const char conjure_help_text[];
 #define MICROPY_PY_BUILTINS_HELP_TEXT conjure_help_text

@@ -3,8 +3,9 @@
 A from-scratch x86_64 operating system written in C, built as an experiment
 with two goals: play native games and vibe code on it, on real hardware.
 
-It boots straight into a Python prompt, and games can be written in C or in
-Python.
+It boots straight into a Python prompt. Games can be written in C or in
+Python, and with a network connection Claude can write them for you from
+inside the OS.
 
 ![The Python prompt on ConjureOS](docs/prompt.png)
 ![Ember, the first game, running on ConjureOS](docs/ember.png)
@@ -19,7 +20,8 @@ What works today:
 - Boots through the [Limine](https://github.com/Limine-Bootloader/Limine)
   bootloader on UEFI, straight into 64-bit C code.
 - Kernel log on the screen and on the serial port, CPU exception reports,
-  timing from the TSC, a page allocator and PCI device discovery.
+  timing from the TSC, the date from the battery-backed clock, a page
+  allocator and PCI device discovery.
 - USB: its own xHCI host controller driver, hub support and a keyboard
   driver. There is no PS/2 code at all; the target machine has no PS/2 port.
 - Graphics: a 640x400 canvas scaled up to whatever framebuffer the firmware
@@ -30,28 +32,44 @@ What works today:
   editing with history and tab completion, and Ctrl-C to stop a script.
 - A `conjure` module that lets Python draw and read the keyboard, and Python
   scripts loaded from the boot volume.
+- Networking: a driver for the Intel e1000 card that QEMU emulates, the lwIP
+  TCP/IP stack (DHCP, DNS, TCP, UDP) behind Python's `socket` module, and
+  Mbed TLS behind the `tls` module, with certificates checked against the
+  build machine's list of trusted authorities.
+- A Claude client in Python: chat at the prompt, ask for a program, and run
+  what it wrote with `/run`.
 - Two small games: **Ember** (in C) and **Rain** (in Python).
 
-Known gaps: everything runs in kernel mode in one address space, drivers poll
-instead of using interrupts, and there is no sound, storage or networking.
-There is no filesystem either, so Python cannot open files; scripts are loaded
-read-only at boot. High-speed and USB 3 hubs are written from the
-specifications but untested, because QEMU only emulates a full-speed hub.
+Known gaps:
+
+- Everything runs in kernel mode in one address space, and drivers poll
+  instead of using interrupts.
+- No sound and no storage. There is no filesystem, so Python cannot open
+  files; scripts are loaded read-only at boot.
+- The only network card supported is the emulated one. There is no driver yet
+  for the Realtek and Wi-Fi hardware on the target board, so on real hardware
+  there would be no network.
+- The Claude client has been run against the live API only as far as its
+  authentication check (no API key was at hand while writing it); its handling
+  of replies is tested against canned responses. Replies arrive whole, not
+  streamed.
+- High-speed and USB 3 hubs are written from the specifications but untested,
+  because QEMU only emulates a full-speed hub.
 
 ## Building and running
 
 On Ubuntu or Debian:
 
 ```
-sudo apt install build-essential python3 qemu-system-x86 ovmf curl
+sudo apt install build-essential python3 qemu-system-x86 ovmf curl ca-certificates
 make run
 ```
 
-`make run` builds the kernel, downloads pinned releases of Limine and
-MicroPython (each checked against a SHA-256), and boots the result in QEMU
-with a USB keyboard as the only input device. It needs KVM. The firmware paths
-in the `Makefile` (`OVMF_CODE`, `OVMF_VARS`) are the Debian ones; override
-them elsewhere.
+`make run` builds the kernel, downloads pinned releases of Limine,
+MicroPython, lwIP and Mbed TLS (each checked against a SHA-256), packs
+everything into a disk image and boots it in QEMU with a USB keyboard and a
+network card. It needs KVM. The firmware paths in the `Makefile`
+(`OVMF_CODE`, `OVMF_VARS`) are the Debian ones; override them elsewhere.
 
 To put the keyboard behind a hub:
 
@@ -61,9 +79,11 @@ make run QEMU_EXTRA="-device usb-hub,bus=xhci.0,port=2 -device usb-kbd,bus=xhci.
 
 ### Real hardware
 
-Untested. The intended route: copy the contents of `build/esp` onto a
-FAT32 USB stick and boot it from the firmware's boot menu, with Secure Boot
-off and the keyboard in a motherboard port.
+Untested. `build/conjureos.img` is a complete disk image: write it to a USB
+stick (for example `sudo dd if=build/conjureos.img of=/dev/sdX bs=4M`, where
+`sdX` is the stick and everything on it is lost), then boot it from the
+firmware's boot menu with Secure Boot off and the keyboard in a motherboard
+port.
 
 ## Using it
 
@@ -72,12 +92,34 @@ At the `>>>` prompt:
 ```python
 >>> help()                 # what there is to do
 >>> conjure.scripts()      # Python scripts on the boot volume
-['rain']
+['claude', 'https', 'rain']
 >>> conjure.run('rain')    # run one; Esc leaves the game
 >>> conjure.ember()        # the built-in game, written in C
+>>> conjure.run('claude')  # chat with Claude (needs an API key, see below)
 ```
 
 Ctrl-C stops a running script and Ctrl-D resets the interpreter.
+
+### Claude
+
+The client needs an [Anthropic API key](https://platform.claude.com/). Give it
+to the build in either of two ways, then run `make run`:
+
+```
+export ANTHROPIC_API_KEY=...          # in the shell that runs make
+# or
+mkdir -p local && echo ... > local/anthropic-api-key.txt
+```
+
+`local/` is ignored by git. The key is copied in plain text into
+`build/esp` and into the disk image, so treat a USB stick made from that
+image like the key itself.
+
+In the chat, `/run` runs the most recent program Claude wrote, `/new`
+starts a fresh conversation and `/quit` leaves. If a program fails, the error
+is passed along with your next message, so "fix it" is enough. The model
+(`claude-opus-5-5`) and how hard it thinks are constants at the top of
+[`claude.py`](python/scripts/claude.py).
 
 ### Writing a game in Python
 
@@ -91,28 +133,36 @@ example in about fifty lines. The `conjure` module is small:
 | `rect(x, y, w, h, color)` | Draw a filled rectangle |
 | `text(x, y, string, color=0xffffff, size=1)` | Draw text in the 8x16 font |
 | `flip()` | Show the canvas and wait for the next frame (60 a second) |
-| `key(k)` | Is a key held? `k` is a `KEY_` constant or a character such as `'a'` |
+| `key(k)` | Is a key held, or was it tapped during the last frame? `k` is a `KEY_` constant or a character such as `'a'` |
 | `read_key()` | Code of the next key pressed, or 0 |
 | `rgb(r, g, b)` | Build a colour; colours are `0xRRGGBB` integers |
 | `text_mode()` | Give the screen back to the prompt |
+| `net()` | `(address, gateway, dns)`, or `None` without a network |
+| `files()`, `read(name)` | List the files on the boot volume; read one as bytes |
+| `columns()` | Width of the text console in characters |
+
+For the network, [`https.py`](python/scripts/https.py) is a small HTTPS client
+(`https.request(method, host, path, headers, body)`), and `socket` and `tls`
+are there for anything lower-level.
 
 ## Layout
 
 | Path | What is in it |
 |---|---|
-| `kernel/src/` | Boot, log, memory, PCI, timing, input, console, graphics |
+| `kernel/src/` | Boot, log, memory, PCI, timing, clock, input, console, graphics |
 | `kernel/src/usb/` | xHCI controller, hub and keyboard drivers |
+| `kernel/src/net/` | Network card driver |
 | `kernel/src/game/` | Ember |
-| `python/` | The MicroPython port: configuration, glue and the `conjure` module |
+| `python/` | The MicroPython port: configuration, glue for the console, network and TLS, and the `conjure` module |
 | `python/scripts/` | Python scripts that end up on the boot volume |
 | `libc/` | The small C library ported code is built against |
+| `tools/mkimage.py` | Packs the boot files into a FAT32 disk image |
 | `third_party/limine/` | The Limine boot protocol header |
 
 ## Roadmap
 
 1. First boot on real hardware.
-2. Networking and TLS, then a native AI coding client, so that software for
-   ConjureOS can be vibe coded on ConjureOS.
+2. A network driver for the real board, so Claude works there too.
 3. User mode, a fuller C library and a filesystem, then CPython.
 4. A native driver for a modern Radeon card: a long shot, and a long way off.
 
@@ -121,7 +171,9 @@ example in about fifty lines. The `conjure` module is small:
 MIT; see [LICENSE](LICENSE).
 
 Third-party pieces: `third_party/limine/limine.h` is from the Limine
-protocol project (0BSD). The Limine bootloader (BSD-2-Clause) and MicroPython
-(MIT, including a maths library derived from musl) are downloaded at build
-time and are not part of this repository. The console font is the 8x16
-"Fixed" font from X11, which is in the public domain.
+protocol project (0BSD). The following are downloaded at build time and are
+not part of this repository: the Limine bootloader (BSD-2-Clause), MicroPython
+(MIT, including a maths library derived from musl), lwIP (BSD-3-Clause) and
+Mbed TLS (Apache-2.0 or GPL-2.0-or-later). The list of certificate authorities
+is copied from the build machine. The console font is the 8x16 "Fixed" font
+from X11, which is in the public domain.

@@ -1,0 +1,10 @@
+#pragma once
+#include <stddef.h>
+
+typedef long time_t;
+
+struct tm {
+    int tm_sec, tm_min, tm_hour;
+    int tm_mday, tm_mon, tm_year;  // month from 0, year from 1900
+    int tm_wday, tm_yday, tm_isdst;
+};
