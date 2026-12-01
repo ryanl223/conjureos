@@ -3,6 +3,9 @@
 #   import https
 #   status, headers, body = https.request("GET", "api.github.com", "/zen",
 #                                         {"User-Agent": "conjureos"})
+#
+# With secure=False it speaks plain HTTP, which is only for machines you
+# trust, such as the host of a virtual machine.
 import socket
 import tls
 import conjure
@@ -22,11 +25,11 @@ def _tls_context():
     return _context
 
 
-def request(method, host, path, headers=None, body=None, port=443):
+def request(method, host, path, headers=None, body=None, port=443, secure=True):
     """Returns (status, headers, body): an int, a dict with lower-case names, bytes."""
     sock = socket.socket()
     sock.connect(socket.getaddrinfo(host, port)[0][-1])
-    stream = _tls_context().wrap_socket(sock, server_hostname=host)
+    stream = _tls_context().wrap_socket(sock, server_hostname=host) if secure else sock
     try:
         lines = ["%s %s HTTP/1.1" % (method, path), "Host: " + host, "Connection: close"]
         for name, value in (headers or {}).items():

@@ -8,6 +8,7 @@ Python, and with a network connection Claude can write them for you from
 inside the OS.
 
 ![The Python prompt on ConjureOS](docs/prompt.png)
+![Claude writing and running a program on ConjureOS](docs/claude.png)
 ![Ember, the first game, running on ConjureOS](docs/ember.png)
 
 ## Status
@@ -37,7 +38,8 @@ What works today:
   Mbed TLS behind the `tls` module, with certificates checked against the
   build machine's list of trusted authorities.
 - A Claude client in Python: chat at the prompt, ask for a program, and run
-  what it wrote with `/run`.
+  what it wrote with `/run`. It works with a Claude subscription through
+  Claude Code on the host, or with an API key.
 - Two small games: **Ember** (in C) and **Rain** (in Python).
 
 Known gaps:
@@ -49,10 +51,10 @@ Known gaps:
 - The only network card supported is the emulated one. There is no driver yet
   for the Realtek and Wi-Fi hardware on the target board, so on real hardware
   there would be no network.
-- The Claude client has been run against the live API only as far as its
-  authentication check (no API key was at hand while writing it); its handling
-  of replies is tested against canned responses. Replies arrive whole, not
-  streamed.
+- The Claude client's API-key route has been run against the live API only
+  as far as its authentication check (no key was at hand while writing it);
+  its handling of replies is tested against canned responses. The Claude Code
+  route is tested end to end. Either way, replies arrive whole, not streamed.
 - High-speed and USB 3 hubs are written from the specifications but untested,
   because QEMU only emulates a full-speed hub.
 
@@ -95,15 +97,36 @@ At the `>>>` prompt:
 ['claude', 'https', 'rain']
 >>> conjure.run('rain')    # run one; Esc leaves the game
 >>> conjure.ember()        # the built-in game, written in C
->>> conjure.run('claude')  # chat with Claude (needs an API key, see below)
+>>> conjure.run('claude')  # chat with Claude (see below)
 ```
 
 Ctrl-C stops a running script and Ctrl-D resets the interpreter.
 
 ### Claude
 
-The client needs an [Anthropic API key](https://platform.claude.com/). Give it
-to the build in either of two ways, then run `make run`:
+`conjure.run('claude')` reaches Claude in one of two ways.
+
+**With a Claude subscription, through Claude Code.** If
+[Claude Code](https://code.claude.com) is installed and signed in on the
+machine that runs `make run`, there is nothing to set up. ConjureOS cannot
+sign in to a subscription itself, so `make run` starts a small bridge
+([`tools/claude-bridge.py`](tools/claude-bridge.py)) next to the virtual
+machine, and each message is handed to Claude Code in its non-interactive
+mode. Worth knowing:
+
+- Your login never leaves the host; ConjureOS only ever sees the replies.
+- Claude Code runs with all its tools switched off, so a message from the
+  virtual machine cannot make it read or change files on the host.
+- The bridge listens on the host's own loopback address only and requires a
+  random token that the build puts on the boot volume.
+- Usage counts against your plan like any other Claude Code use, and this is
+  meant for your own use on your own machine.
+- It works in the virtual machine only: on real hardware there is no host
+  next door.
+
+**With an API key.** Give an [Anthropic API key](https://platform.claude.com/)
+to the build in either of two ways, then run `make run`. A key takes
+precedence over the bridge.
 
 ```
 export ANTHROPIC_API_KEY=...          # in the shell that runs make
@@ -113,13 +136,12 @@ mkdir -p local && echo ... > local/anthropic-api-key.txt
 
 `local/` is ignored by git. The key is copied in plain text into
 `build/esp` and into the disk image, so treat a USB stick made from that
-image like the key itself.
+image like the key itself. With a key the model is `claude-opus-5-5`; with
+Claude Code it is whichever model your Claude Code uses.
 
 In the chat, `/run` runs the most recent program Claude wrote, `/new`
 starts a fresh conversation and `/quit` leaves. If a program fails, the error
-is passed along with your next message, so "fix it" is enough. The model
-(`claude-opus-5-5`) and how hard it thinks are constants at the top of
-[`claude.py`](python/scripts/claude.py).
+is passed along with your next message, so "fix it" is enough.
 
 ### Writing a game in Python
 
@@ -157,6 +179,7 @@ are there for anything lower-level.
 | `python/scripts/` | Python scripts that end up on the boot volume |
 | `libc/` | The small C library ported code is built against |
 | `tools/mkimage.py` | Packs the boot files into a FAT32 disk image |
+| `tools/claude-bridge.py` | Runs on the host: relays the chat to Claude Code |
 | `third_party/limine/` | The Limine boot protocol header |
 
 ## Roadmap
