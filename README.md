@@ -1,7 +1,7 @@
 # ConjureOS
 
 A from-scratch x86_64 operating system written in C, built as an experiment
-with one goal: play games on it, on real hardware.
+with two goals: play native games and vibe code on it, on real hardware.
 
 ![Ember, the first game, running on ConjureOS](docs/ember.png)
 
@@ -69,7 +69,8 @@ off and the keyboard in a motherboard port.
 
 1. First boot on real hardware.
 2. A scripting language for games (MicroPython or Lua).
-3. Networking and TLS.
+3. Networking and TLS, then a native AI coding client, so that software for
+   ConjureOS can be vibe coded on ConjureOS.
 4. User mode, a C library and a filesystem, then CPython.
 5. A native driver for a modern Radeon card: a long shot, and a long way off.
 
