@@ -31,8 +31,12 @@ MBEDTLS_COMMIT := 0bebf8b8c7f07abe3571ded48a11aa907a1ffb20
 MBEDTLS_SHA256 := 61ac65f6362f898677b2a4cf2a769b41e4aee0985cb45f046d3b719388e5be59
 MBEDTLS_URL    := https://github.com/Mbed-TLS/mbedtls/archive/$(MBEDTLS_COMMIT).tar.gz
 
-# GNU Unifont: a glyph for every character, for the console (which keeps
-# its own font for ASCII).
+# The console's fonts. Terminus is its typeface, in a size chosen to suit
+# the screen; GNU Unifont supplies every character Terminus does not have.
+TERMINUS_VERSION := 4.49.1
+TERMINUS_SHA256  := d961c1b781627bf417f9b340693d64fc219e0113ad3a3af1a3424c7aa373ef79
+TERMINUS_URL     := https://downloads.sourceforge.net/project/terminus-font/terminus-font-4.49/terminus-font-$(TERMINUS_VERSION).tar.gz
+
 UNIFONT_VERSION := 18.0.02
 UNIFONT_SHA256  := cc1e389bb3a473f7b0edca4356e5b04db5d96a997140898e35d88a49c5a4f476
 UNIFONT_URL     := https://ftp.gnu.org/gnu/unifont/unifont-$(UNIFONT_VERSION)/unifont_all-$(UNIFONT_VERSION).hex.gz
@@ -146,8 +150,9 @@ ROOT_ARGS     := $(foreach p,$(DYN_PROGS),--map $(BUILD)/user/$(p)=/usr/bin/$(p)
 ESP_SCRIPTS += $(ROOT_IMAGE)
 BOOT_FILES  += root.img
 
-# The console's font for everything beyond ASCII.
+# The console's font file.
 UNIFONT     := $(BUILD)/deps/unifont_all-$(UNIFONT_VERSION).hex.gz
+TERMINUS    := $(BUILD)/deps/terminus-font-$(TERMINUS_VERSION).tar.gz
 ESP_SCRIPTS += $(ESP)/boot/font.bin
 BOOT_FILES  += font.bin
 
@@ -218,9 +223,15 @@ $(UNIFONT):
 	echo "$(UNIFONT_SHA256)  $@.part" | sha256sum -c -
 	mv $@.part $@
 
-$(ESP)/boot/font.bin: $(UNIFONT) tools/mkfont.py
+$(TERMINUS):
 	@mkdir -p $(dir $@)
-	python3 tools/mkfont.py $< $@
+	curl -fsSL -o $@.part $(TERMINUS_URL)
+	echo "$(TERMINUS_SHA256)  $@.part" | sha256sum -c -
+	mv $@.part $@
+
+$(ESP)/boot/font.bin: $(TERMINUS) $(UNIFONT) tools/mkfont.py
+	@mkdir -p $(dir $@)
+	python3 tools/mkfont.py $@ --terminus $(TERMINUS) --unifont $(UNIFONT)
 
 $(ESP)/boot/bin/%: $(BUILD)/user/%
 	@mkdir -p $(dir $@)

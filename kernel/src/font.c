@@ -103,41 +103,99 @@ const uint8_t font8x16[95][FONT_H] = {
 
 // ---- the font file ----
 
-struct font_entry {
-    uint32_t code;  // top bit: 16 pixels wide
+enum { FACE_BOLD = 1, FACE_FALLBACK = 2 };
+
+struct face {
+    uint16_t width, height, flags, unused;
+    uint32_t count, index;
+};
+
+struct entry {
+    uint32_t code;  // in the fallback face, top bit: 16 pixels wide
     uint32_t offset;
 };
 
 static const uint8_t *file_data;
-static const struct font_entry *entries;
-static uint32_t nentries;
+static const struct face *faces, *regular, *bold, *fallback;
+static uint32_t nfaces;
 
 void font_load(const void *data, uint64_t size) {
     const uint8_t *bytes = data;
-    uint32_t count;
+    uint32_t version, count;
     if (size < 16 || memcmp(bytes, "CONJFONT", 8) != 0) return;
-    memcpy(&count, bytes + 8, 4);
-    if (count > (size - 16) / sizeof(struct font_entry)) return;
-    const struct font_entry *table = (const void *)(bytes + 16);
-    // The last glyph must lie inside the file; they are stored in order.
-    if (count && (uint64_t)table[count - 1].offset + (table[count - 1].code >> 31 ? 2 : 1) * FONT_H > size) return;
+    memcpy(&version, bytes + 8, 4);
+    memcpy(&count, bytes + 12, 4);
+    if (version != 2 || count > 64 || 16 + (uint64_t)count * sizeof(struct face) > size) return;
+    const struct face *table = (const void *)(bytes + 16);
+    for (uint32_t i = 0; i < count; i++) {
+        // Each face's index, and its last and furthest glyph, must lie inside the file.
+        const struct face *f = &table[i];
+        uint64_t glyph = (uint64_t)(f->flags & FACE_FALLBACK ? 2 : (f->width + 7) / 8) * f->height;
+        if (!f->count || f->width > 16 || f->height > 32 || f->index > size || f->count > (size - f->index) / sizeof(struct entry)) return;
+        const struct entry *e = (const void *)(bytes + f->index);
+        if (e[f->count - 1].offset + glyph > size) return;
+    }
     file_data = bytes;
-    entries = table;
-    nentries = count;
+    faces = table;
+    nfaces = count;
+    for (uint32_t i = 0; i < count; i++)
+        if (table[i].flags & FACE_FALLBACK) fallback = &table[i];
 }
 
-const uint8_t *font_glyph(uint32_t ch, bool *wide) {
-    *wide = false;
-    if (ch >= 32 && ch < 127) return font8x16[ch - 32];
-    uint32_t low = 0, high = nentries;
+bool font_size(unsigned index, unsigned *width, unsigned *height) {
+    for (uint32_t i = 0; i < nfaces; i++) {
+        if (faces[i].flags) continue;
+        if (index--) continue;
+        *width = faces[i].width;
+        *height = faces[i].height;
+        return true;
+    }
+    return false;
+}
+
+bool font_use(unsigned width, unsigned height) {
+    regular = bold = NULL;
+    for (uint32_t i = 0; i < nfaces; i++) {
+        if (faces[i].width != width || faces[i].height != height || (faces[i].flags & FACE_FALLBACK)) continue;
+        if (faces[i].flags & FACE_BOLD) bold = &faces[i];
+        else regular = &faces[i];
+    }
+    if (!regular) bold = NULL;
+    return regular != NULL;
+}
+
+bool font_has_bold(void) {
+    return bold != NULL;
+}
+
+static const struct entry *find(const struct face *f, uint32_t ch) {
+    const struct entry *entries = (const void *)(file_data + f->index);
+    uint32_t low = 0, high = f->count;
     while (low < high) {
         uint32_t mid = (low + high) / 2, code = entries[mid].code & 0x7fffffff;
         if (code < ch) low = mid + 1;
         else if (code > ch) high = mid;
-        else {
-            *wide = entries[mid].code >> 31;
-            return file_data + entries[mid].offset;
-        }
+        else return &entries[mid];
     }
     return NULL;
+}
+
+bool font_glyph(uint32_t ch, bool want_bold, glyph_t *out) {
+    const struct entry *e;
+    const struct face *f = want_bold && bold ? bold : regular;
+    for (int attempt = 0; f && attempt < 2; attempt++, f = f == regular ? NULL : regular)
+        if ((e = find(f, ch))) {
+            *out = (glyph_t){file_data + e->offset, (uint8_t)f->width, (uint8_t)f->height, (uint8_t)((f->width + 7) / 8)};
+            return true;
+        }
+    if (ch >= 32 && ch < 127) {
+        *out = (glyph_t){font8x16[ch - 32], FONT_W, FONT_H, 1};
+        return true;
+    }
+    if (fallback && (e = find(fallback, ch))) {
+        bool wide = e->code >> 31;
+        *out = (glyph_t){file_data + e->offset, wide ? 16 : 8, 16, wide ? 2 : 1};
+        return true;
+    }
+    return false;
 }

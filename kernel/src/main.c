@@ -23,13 +23,13 @@ void kmain(void) {
     serial_init();
     boot_init();
     cpu_enable_fpu();
-    fbcon_init(boot_fb);
     for (unsigned i = 0; i < boot_file_count(); i++)
         if (strcmp(boot_file_path(i), "/boot/font.bin") == 0) {
             uint64_t size;
             const void *data = boot_file_data(i, &size);
             font_load(data, size);
         }
+    fbcon_init(boot_fb);
     kprintf("ConjureOS: booting\n");
     if (boot_fb) kprintf("fb: %lux%lu, %u bpp\n", boot_fb->width, boot_fb->height, boot_fb->bpp);
 

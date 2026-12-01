@@ -26,11 +26,16 @@ What works today:
 - Kernel log on the screen and on the serial port, CPU exception reports,
   timing from the TSC, the date from the battery-backed clock, a page
   allocator and PCI device discovery.
-- A console that is a terminal emulator in its own right: UTF-8 text with
-  glyphs for all of Unicode's first two planes (GNU Unifont), 24-bit
-  colour, bold, dim, underline and inverse, scrolling regions, the
+- A console that is a terminal emulator in its own right: UTF-8 text,
+  24-bit colour, bold, dim, underline and inverse, scrolling regions, the
   alternate screen, and the questions programs ask a terminal (cursor
   position, colours). It presents itself as `xterm-256color`.
+- Its typeface is Terminus, regular and bold, in whichever of five sizes
+  (8 by 16 up to 16 by 32 pixels) gives about 160 columns on the screen at
+  hand, with a margin round the text. GNU Unifont supplies every character
+  Terminus lacks, across Unicode's first two planes. Lines, blocks, shading
+  and a few markers the console draws itself, so that boxes join exactly
+  and shading is a flat tint at any size.
 - USB: its own xHCI host controller driver, hub support and a keyboard
   driver. There is no PS/2 code at all; the target machine has no PS/2 port.
 - Graphics: a 640x400 canvas scaled up to whatever framebuffer the firmware
@@ -117,6 +122,9 @@ Known gaps:
   streamed.
 - High-speed and USB 3 hubs are written from the specifications but untested,
   because QEMU only emulates a full-speed hub.
+- The console has been seen at 1280 by 800, 1920 by 1080 and 2560 by 1440.
+  On a 4K screen it would draw a 12 by 24 font at double size, which has
+  not been tried: QEMU's display would not go that high here.
 
 ## Building and running
 
@@ -128,7 +136,8 @@ make run
 ```
 
 `make run` builds the kernel, downloads pinned releases of Limine,
-MicroPython, lwIP, Mbed TLS and GNU Unifont (each checked against a SHA-256), packs
+MicroPython, lwIP, Mbed TLS and the Terminus and GNU Unifont fonts (each checked
+against a SHA-256), packs
 everything into a disk image and boots it in QEMU with a USB keyboard, a
 network card and 2 GB of memory. It needs KVM. The firmware paths in the `Makefile`
 (`OVMF_CODE`, `OVMF_VARS`) are the Debian ones; override them elsewhere.
@@ -328,7 +337,7 @@ are there for anything lower-level.
 | `libc/` | The small C library ported code is built against |
 | `tools/mkimage.py` | Packs the boot files into a FAT32 disk image |
 | `tools/mkroot.py` | Packs programs and libraries from the build machine into the root filesystem image |
-| `tools/mkfont.py` | Converts GNU Unifont into the console's font file |
+| `tools/mkfont.py` | Builds the console's font file from Terminus and GNU Unifont |
 | `tools/mkdata.py` | Makes an empty data disk |
 | `third_party/limine/` | The Limine boot protocol header |
 
@@ -364,8 +373,9 @@ Third-party pieces: `third_party/limine/limine.h` is from the Limine
 protocol project (0BSD). The following are downloaded at build time and are
 not part of this repository: the Limine bootloader (BSD-2-Clause), MicroPython
 (MIT, including a maths library derived from musl), lwIP (BSD-3-Clause),
-Mbed TLS (Apache-2.0 or GPL-2.0-or-later) and GNU Unifont (GPL-2.0-or-later
-with the font embedding exception, or the SIL Open Font License 1.1). The list of certificate authorities
+Mbed TLS (Apache-2.0 or GPL-2.0-or-later), the Terminus font (SIL Open Font
+License 1.1) and GNU Unifont (GPL-2.0-or-later with the font embedding
+exception, or the SIL Open Font License 1.1). The list of certificate authorities
 is copied from the build machine, as are busybox and the programs and
 libraries in the root filesystem image. The console font is the 8x16 "Fixed" font
 from X11, which is in the public domain.

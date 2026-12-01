@@ -4,6 +4,10 @@
 
 #define MAX_COLS 240
 #define MAX_ROWS 100
+#define MAX_FONT_W 16
+#define MAX_FONT_H 32
+#define MAX_SCALE  4
+#define COLUMNS_WANTED 160  // what the choice of text size aims for
 #define MAX_PARAMS 24
 
 #define DEFAULT_FG 0xd0d0d0
@@ -22,6 +26,8 @@ typedef struct {
 
 static struct limine_framebuffer *fb;
 static uint32_t scale = 1, cols = 80, rows = 25;
+static uint32_t font_w = FONT_W, font_h = FONT_H;  // a character, in the font's pixels; each is drawn scale by scale
+static uint32_t origin_x, origin_y;                // where the text starts: there is a margin all round
 static bool visible = true;
 
 // The text: a main screen, and the alternate one full-screen programs
@@ -96,47 +102,150 @@ static uint32_t mix(uint32_t a, uint32_t b, uint32_t weight) {
     return out;
 }
 
-// Shown where the font has nothing for a character.
+// Shown where no font has anything for a character.
 static const uint8_t missing_glyph[FONT_H] = {0, 0, 0, 0x7e, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x7e, 0, 0, 0};
+
+// The cell being drawn, one byte a pixel, before it is scaled and coloured.
+static uint8_t ink[MAX_FONT_H][2 * MAX_FONT_W];
+
+static void ink_box(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    for (uint32_t y = y0; y < y1 && y < MAX_FONT_H; y++)
+        for (uint32_t x = x0; x < x1 && x < 2 * MAX_FONT_W; x++) ink[y][x] = 1;
+}
+
+// Some characters the console draws itself instead of taking from a font,
+// so that at any size lines meet from cell to cell, blocks fill exactly
+// their share of the cell, and shading is a flat tint rather than a
+// pattern of dots. For shading, *shade says how much (in quarters) of the
+// cell's colour is ink. Returns false for every other character.
+static bool draw_own(uint32_t ch, uint32_t w, uint32_t h, uint32_t *shade) {
+    uint32_t t = w / 8 ? w / 8 : 1, cx = w / 2, cy = h / 2, r = w / 4;
+
+    // Light lines: which arms the character has (1 up, 2 down, 4 left,
+    // 8 right), and 16 for a rounded corner.
+    int arms = -1;
+    switch (ch) {
+    case 0x2500: arms = 12; break; case 0x2502: arms = 3; break;
+    case 0x250c: arms = 10; break; case 0x2510: arms = 6; break; case 0x2514: arms = 9; break; case 0x2518: arms = 5; break;
+    case 0x251c: arms = 11; break; case 0x2524: arms = 7; break; case 0x252c: arms = 14; break; case 0x2534: arms = 13; break;
+    case 0x253c: arms = 15; break;
+    case 0x256d: arms = 26; break; case 0x256e: arms = 22; break; case 0x2570: arms = 25; break; case 0x256f: arms = 21; break;
+    }
+    if (arms >= 0) {
+        bool up = arms & 1, down = arms & 2, left = arms & 4, right = arms & 8;
+        if (arms & 16) {  // one arm each way, joined by a short diagonal
+            if (up) ink_box(cx, 0, cx + t, cy - r + t);
+            if (down) ink_box(cx, cy + r, cx + t, h);
+            if (left) ink_box(0, cy, cx - r + t, cy + t);
+            if (right) ink_box(cx + r, cy, w, cy + t);
+            for (uint32_t k = 1; k < r; k++) {
+                uint32_t x = right ? cx + k : cx - k, y = down ? cy + (r - k) : cy - (r - k);
+                ink_box(x, y, x + t, y + t);
+            }
+        } else {
+            if (up) ink_box(cx, 0, cx + t, cy + t);
+            if (down) ink_box(cx, cy, cx + t, h);
+            if (left) ink_box(0, cy, cx + t, cy + t);
+            if (right) ink_box(cx, cy, w, cy + t);
+        }
+        return true;
+    }
+    if (ch == 0x254c || ch == 0x2504 || ch == 0x2508) {  // dashed lines, across
+        for (uint32_t x = 0; x < w; x++)
+            if (x % (w / 2) >= t) ink_box(x, cy, x + 1, cy + t);
+        return true;
+    }
+    if (ch == 0x254e || ch == 0x2506 || ch == 0x250a) {  // and down
+        for (uint32_t y = 0; y < h; y++)
+            if (y % (h / 4) >= t) ink_box(cx, y, cx + t, y + 1);
+        return true;
+    }
+
+    // Blocks: a number of eighths from the bottom or the left, the halves,
+    // and the quarters in every combination.
+    if (ch >= 0x2581 && ch <= 0x2588) { ink_box(0, h - h * (ch - 0x2580) / 8, w, h); return true; }
+    if (ch >= 0x2589 && ch <= 0x258f) { ink_box(0, 0, w * (0x2590 - ch) / 8, h); return true; }
+    if (ch == 0x2580) { ink_box(0, 0, w, h / 2); return true; }
+    if (ch == 0x2590) { ink_box(w / 2, 0, w, h); return true; }
+    if (ch == 0x2594) { ink_box(0, 0, w, h / 8); return true; }
+    if (ch == 0x2595) { ink_box(w - w / 8, 0, w, h); return true; }
+    if (ch >= 0x2596 && ch <= 0x259f) {
+        // Which quarters: 1 upper left, 2 upper right, 4 lower left, 8 lower right.
+        static const uint8_t quarters[10] = {4, 8, 1, 13, 9, 7, 11, 2, 6, 14};
+        uint8_t q = quarters[ch - 0x2596];
+        if (q & 1) ink_box(0, 0, w / 2, h / 2);
+        if (q & 2) ink_box(w / 2, 0, w, h / 2);
+        if (q & 4) ink_box(0, h / 2, w / 2, h);
+        if (q & 8) ink_box(w / 2, h / 2, w, h);
+        return true;
+    }
+    if (ch >= 0x2591 && ch <= 0x2593) {
+        *shade = ch - 0x2590;
+        return true;
+    }
+
+    // A dot, filled or hollow, large enough to read as a marker.
+    if (ch == 0x25cf || ch == 0x25cb) {
+        int outer = (int)(w * 3 / 4), inner = outer - 2 * (int)t - 1;
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) {
+                int dx = 2 * (int)x + 1 - (int)w, dy = 2 * (int)y + 1 - (int)h, d = dx * dx + dy * dy;
+                if (d <= outer * outer && (ch == 0x25cf || d > inner * inner)) ink[y][x] = 1;
+            }
+        return true;
+    }
+    return false;
+}
+
+// Fits a glyph to a space of w by h pixels. One of the right size is
+// copied; any other is stretched or squeezed, a pixel of the result being
+// inked if any of the glyph's pixels under it is.
+static void draw_glyph(const glyph_t *g, uint32_t x0, uint32_t w, uint32_t h) {
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t sy0 = y * g->height / h, sy1 = g->height > h ? ((y + 1) * g->height + h - 1) / h : sy0 + 1;
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t sx0 = x * g->width / w, sx1 = g->width > w ? ((x + 1) * g->width + w - 1) / w : sx0 + 1;
+            for (uint32_t sy = sy0; sy < sy1 && !ink[y][x0 + x]; sy++)
+                for (uint32_t sx = sx0; sx < sx1; sx++)
+                    if (g->rows[sy * g->bytes + sx / 8] & (0x80 >> (sx % 8))) {
+                        ink[y][x0 + x] = 1;
+                        break;
+                    }
+        }
+    }
+}
 
 // Draws one cell as it should now look, or both cells of a wide character.
 static void draw(uint32_t row, uint32_t col, cell_t c) {
     uint32_t fg = c.fg, bg = c.bg;
-    if (c.attr & BOLD) fg = mix(0xffffff, fg, 1);
+    if ((c.attr & BOLD) && !font_has_bold()) fg = mix(0xffffff, fg, 1);  // with no bold face, bold is brighter
     if (c.attr & DIM) fg = mix(fg, bg, 2);
     if (!(c.attr & INVERSE) != !(c.attr & CURSOR)) {
         uint32_t t = fg;
         fg = bg, bg = t;
     }
-    uint32_t ink = pixel(fg), paper = pixel(bg);
-    bool glyph_wide;
-    const uint8_t *glyph = font_glyph(c.ch, &glyph_wide);
-    if (!glyph) glyph = missing_glyph, glyph_wide = false;
-    uint32_t span = (c.attr & WIDE) && col + 1 < cols ? 2 : 1, width = span * FONT_W;
+    uint32_t span = (c.attr & WIDE) && col + 1 < cols ? 2 : 1, w = span * font_w, h = font_h, shade = 0;
+    memset(ink, 0, sizeof ink);
+    if (span == 1 && draw_own(c.ch, w, h, &shade)) {
+        if (shade) bg = mix(fg, bg, shade);
+    } else {
+        glyph_t g;
+        if (!font_glyph(c.ch, c.attr & BOLD, &g)) g = (glyph_t){missing_glyph, FONT_W, FONT_H, 1};
+        // A glyph meant for one cell, in the two cells of a wide
+        // character, sits in the middle at its usual width.
+        if (span == 2 && g.width * h <= font_w * g.height) draw_glyph(&g, font_w / 2, font_w, h);
+        else draw_glyph(&g, 0, w, h);
+    }
+    if (c.attr & UNDERLINE) ink_box(0, h - h / 8, w, h - h / 8 + (h / 16 ? h / 16 : 1));
+    if (c.attr & STRIKE) ink_box(0, h / 2, w, h / 2 + (h / 16 ? h / 16 : 1));
 
-    uint32_t line[2 * FONT_W * 8];
-    uint8_t *dst = (uint8_t *)fb->address + (uint64_t)row * FONT_H * scale * fb->pitch + (uint64_t)col * FONT_W * scale * 4;
-    for (uint32_t gy = 0; gy < FONT_H; gy++) {
-        // This row of the glyph as bits, leftmost pixel on top, fitted to
-        // the cells it has: a wide glyph in one cell is squeezed to half
-        // its width, a narrow one in two cells sits in the middle.
-        uint32_t bits;
-        if (!glyph_wide) {
-            bits = span == 2 ? (uint32_t)glyph[gy] << 4 : glyph[gy];
-        } else if (span == 2) {
-            bits = (uint32_t)glyph[2 * gy] << 8 | glyph[2 * gy + 1];
-        } else {
-            uint32_t full = (uint32_t)glyph[2 * gy] << 8 | glyph[2 * gy + 1];
-            bits = 0;
-            for (int x = 0; x < 8; x++)
-                if (full & (0xc000u >> (2 * x))) bits |= 0x80u >> x;
-        }
-        if (((c.attr & UNDERLINE) && gy == FONT_H - 2) || ((c.attr & STRIKE) && gy == FONT_H / 2)) bits = ~0u;
-        for (uint32_t gx = 0; gx < width; gx++) {
-            uint32_t color = (bits >> (width - 1 - gx)) & 1 ? ink : paper;
-            for (uint32_t s = 0; s < scale; s++) line[gx * scale + s] = color;
-        }
-        for (uint32_t s = 0; s < scale; s++, dst += fb->pitch) memcpy(dst, line, (size_t)width * scale * 4);
+    static uint32_t line[2 * MAX_FONT_W * MAX_SCALE];
+    uint32_t paper = pixel(bg), pen = pixel(fg);
+    uint8_t *dst = (uint8_t *)fb->address + (uint64_t)(origin_y + row * font_h * scale) * fb->pitch + (uint64_t)(origin_x + col * font_w * scale) * 4;
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++)
+            for (uint32_t s = 0; s < scale; s++) line[x * scale + s] = ink[y][x] ? pen : paper;
+        for (uint32_t s = 0; s < scale; s++, dst += fb->pitch) memcpy(dst, line, (size_t)w * scale * 4);
     }
 }
 
@@ -623,15 +732,34 @@ static void put(uint8_t byte) {
 void fbcon_init(struct limine_framebuffer *f) {
     if (!f || f->memory_model != LIMINE_FRAMEBUFFER_RGB || f->bpp != 32) return;
     fb = f;
-    // Aim for at least 100 columns whatever the resolution, so that text
-    // stays readable on a 4K-class panel without wasting a small one.
-    scale = fb->width / 800;
-    if (scale < 1) scale = 1;
-    if (scale > 8) scale = 8;
-    cols = fb->width / (FONT_W * scale);
-    rows = fb->height / (FONT_H * scale);
+    // The text size: whichever of the font's sizes, drawn at whichever
+    // whole multiple, comes closest to the number of columns wanted. A
+    // screen 1280 wide gets 8 by 16, one 2560 wide gets 16 by 32.
+    uint32_t best = ~0u;
+    unsigned w, h;
+    for (unsigned i = 0; font_size(i, &w, &h); i++)
+        for (uint32_t s = 1; s <= MAX_SCALE; s++) {
+            uint32_t n = fb->width / (w * s), off = n > COLUMNS_WANTED ? n - COLUMNS_WANTED : COLUMNS_WANTED - n;
+            if (w > MAX_FONT_W || h > MAX_FONT_H || off >= best) continue;
+            best = off;
+            font_w = w, font_h = h, scale = s;
+        }
+    if (best == ~0u || !font_use(font_w, font_h)) {
+        // No font file: the built-in font, made bigger on a large screen.
+        font_w = FONT_W, font_h = FONT_H;
+        scale = fb->width / 800;
+        if (scale < 1) scale = 1;
+        if (scale > MAX_SCALE) scale = MAX_SCALE;
+    }
+    // A margin about one character wide all round, and the text centred in
+    // what is left.
+    uint32_t cell_w = font_w * scale, cell_h = font_h * scale, margin = cell_w;
+    cols = (fb->width - 2 * margin) / cell_w;
+    rows = (fb->height - 2 * margin) / cell_h;
     if (cols > MAX_COLS) cols = MAX_COLS;
     if (rows > MAX_ROWS) rows = MAX_ROWS;
+    origin_x = (uint32_t)(fb->width - cols * cell_w) / 2;
+    origin_y = (uint32_t)(fb->height - rows * cell_h) / 2;
     for (uint32_t r = 0; r < MAX_ROWS; r++)
         for (uint32_t c = 0; c < MAX_COLS; c++) main_screen[r][c] = alt_screen[r][c] = (cell_t){' ', DEFAULT_FG, DEFAULT_BG, 0};
     region_top = 0, region_bottom = rows - 1;
@@ -640,8 +768,8 @@ void fbcon_init(struct limine_framebuffer *f) {
 
 unsigned fbcon_columns(void) { return fb ? cols : 80; }
 unsigned fbcon_rows(void) { return fb ? rows : 25; }
-unsigned fbcon_width(void) { return fb ? cols * FONT_W * scale : 640; }
-unsigned fbcon_height(void) { return fb ? rows * FONT_H * scale : 400; }
+unsigned fbcon_width(void) { return fb ? cols * font_w * scale : 640; }
+unsigned fbcon_height(void) { return fb ? rows * font_h * scale : 400; }
 
 void fbcon_write(const char *data, size_t len) {
     if (!fb) return;
