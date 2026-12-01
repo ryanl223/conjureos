@@ -27,17 +27,35 @@ static bool default_ignored(int sig) {
     return sig == 17 || sig == 18 || sig == 23 || sig == 28 || (sig >= 19 && sig <= 22);
 }
 
-void signal_send(process_t *p, int sig) {
-    if (!p || p->state == PROC_ZOMBIE || sig < 1 || sig > NSIG) return;
-    uint64_t handler = p->actions[sig].handler;
+void signal_send_thread(process_t *t, int sig) {
+    if (!t || !process_alive(t) || sig < 1 || sig > NSIG) return;
+    uint64_t handler = t->sighand->actions[sig].handler;
     if (sig != SIGKILL && (handler == SIG_IGN || (handler == SIG_DFL && default_ignored(sig)))) return;
-    p->pending |= BIT(sig);
+    t->pending |= BIT(sig);
+}
+
+// A signal for a process goes to one of its threads: one that has not
+// blocked it if there is one, and the thread named if that will do.
+void signal_send(process_t *p, int sig) {
+    if (!p || sig < 1 || sig > NSIG) return;
+    process_t *target = NULL;
+    for (process_t *q = process_first(); q; q = q->next) {
+        if (q->tgid != p->tgid || !process_alive(q)) continue;
+        bool open = !(q->blocked & BIT(sig));
+        if (!target || (open && ((target->blocked & BIT(sig)) || q == p))) target = q;
+    }
+    signal_send_thread(target, sig);
+}
+
+// Has this process not ended yet? Asked of its leader.
+static bool running(const process_t *p) {
+    return p->pid == p->tgid && p->state != PROC_ZOMBIE && p->state != PROC_DEAD;
 }
 
 int signal_send_group(int pgid, int sig) {
     int count = 0;
     for (process_t *p = process_first(); p; p = p->next)
-        if (p->pgid == pgid && p->state != PROC_ZOMBIE) {
+        if (p->pgid == pgid && running(p)) {
             signal_send(p, sig);
             count++;
         }
@@ -51,7 +69,7 @@ bool signal_deliverable(const process_t *p) {
 void signal_reset_for_exec(process_t *p) {
     // Handlers were code in the old program; ignored signals stay ignored.
     for (int sig = 1; sig <= NSIG; sig++)
-        if (p->actions[sig].handler != SIG_IGN) memset(&p->actions[sig], 0, sizeof p->actions[sig]);
+        if (p->sighand->actions[sig].handler != SIG_IGN) memset(&p->sighand->actions[sig], 0, sizeof p->sighand->actions[sig]);
 }
 
 // What the handler finds on its stack, as on Linux: where to return to, the
@@ -116,11 +134,10 @@ bool signal_deliver(process_t *p) {
         if (!ready) return true;
         int sig = __builtin_ctzll(ready) + 1;
         p->pending &= ~BIT(sig);
-        struct sigaction_k action = p->actions[sig];
+        struct sigaction_k action = p->sighand->actions[sig];
         if (sig != SIGKILL && (action.handler == SIG_IGN || (action.handler == SIG_DFL && default_ignored(sig)))) continue;
         if (sig == SIGKILL || action.handler == SIG_DFL) {
-            p->exit_status = sig;
-            p->state = PROC_ZOMBIE;
+            process_end(p, sig);
             return false;
         }
 
@@ -136,14 +153,13 @@ bool signal_deliver(process_t *p) {
         }
         p->state = PROC_RUNNABLE;
         if (!push_frame(p, sig, &action)) {
-            p->exit_status = SIGSEGV;
-            p->state = PROC_ZOMBIE;
+            process_end(p, SIGSEGV);
             return false;
         }
         p->in_sigsuspend = false;
         p->blocked |= action.mask | ((action.flags & SA_NODEFER) ? 0 : BIT(sig));
         p->blocked &= ~UNBLOCKABLE;
-        if (action.flags & SA_RESETHAND) p->actions[sig].handler = SIG_DFL;
+        if (action.flags & SA_RESETHAND) p->sighand->actions[sig].handler = SIG_DFL;
         return true;  // one handler at a time; anything else waits for the next return to user mode
     }
 }
@@ -179,12 +195,12 @@ int64_t signal_action(int sig, uint64_t act, uint64_t old) {
     if (sig < 1 || sig > NSIG) return -EINVAL;
     if (old) {
         if (!process_range_ok(current, old, 32, true)) return -EFAULT;
-        memcpy((void *)old, &current->actions[sig], 32);
+        memcpy((void *)old, &current->sighand->actions[sig], 32);
     }
     if (act) {
         if (sig == SIGKILL || sig == SIGSTOP) return -EINVAL;
         if (!process_range_ok(current, act, 32, false)) return -EFAULT;
-        memcpy(&current->actions[sig], (const void *)act, 32);
+        memcpy(&current->sighand->actions[sig], (const void *)act, 32);
     }
     return 0;
 }
@@ -220,7 +236,7 @@ int64_t signal_suspend(uint64_t mask) {
         current->in_sigsuspend = true;
     }
     current->blocked = *(const uint64_t *)mask & ~UNBLOCKABLE;
-    process_block(WAIT_SIGNAL, NULL);
+    process_block(WAIT_SIGNAL);
     return -ERESTARTSYS;
 }
 
@@ -229,13 +245,13 @@ int64_t signal_kill(int64_t pid, int sig) {
     int count = 0;
     if (pid > 0) {
         process_t *p = process_find((int)pid);
-        if (p && p->state != PROC_ZOMBIE) {
+        if (p && running(p)) {
             signal_send(p, sig);
             count = 1;
         }
     } else if (pid == -1) {
         for (process_t *p = process_first(); p; p = p->next)
-            if (p != current && p->state != PROC_ZOMBIE) {
+            if (p->tgid != current->tgid && running(p)) {
                 signal_send(p, sig);
                 count++;
             }
@@ -243,4 +259,12 @@ int64_t signal_kill(int64_t pid, int sig) {
         count = signal_send_group(pid == 0 ? current->pgid : (int)-pid, sig);
     }
     return count ? 0 : -ESRCH;
+}
+
+int64_t signal_kill_thread(int tid, int sig) {
+    if (sig < 0 || sig > NSIG) return -EINVAL;
+    process_t *t = process_find(tid);
+    if (!t || !process_alive(t)) return -ESRCH;
+    signal_send_thread(t, sig);
+    return 0;
 }

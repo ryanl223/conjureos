@@ -66,14 +66,14 @@ static int user_path(uint64_t ptr, char *buf) {
 // ---- descriptors ----
 
 static open_file_t *file_of(uint64_t fd) {
-    return fd < MAX_FDS ? current->fds[fd] : NULL;
+    return fd < MAX_FDS ? current->files->fds[fd] : NULL;
 }
 
 static int64_t install(open_file_t *f, uint64_t lowest, bool cloexec) {
     for (uint64_t fd = lowest; fd < MAX_FDS; fd++) {
-        if (current->fds[fd]) continue;
-        current->fds[fd] = f;
-        current->cloexec[fd] = cloexec;
+        if (current->files->fds[fd]) continue;
+        current->files->fds[fd] = f;
+        current->files->cloexec[fd] = cloexec;
         f->refs++;
         return (int64_t)fd;
     }
@@ -108,47 +108,56 @@ static int64_t open_inode(inode_t *inode, int flags, uint64_t lowest) {
 }
 
 void fs_files_init(process_t *p) {
+    files_t *files = kzalloc(sizeof *files);
+    files->refs = 1;
+    files->umask = 022;
+    files->cwd = vfs_root();
+    vfs_hold(files->cwd);
+    p->files = files;
     process_t *saved = current;
     current = p;  // the helpers below act on the current process
-    p->cwd = vfs_root();
-    vfs_hold(p->cwd);
     inode_t *tty;
-    if (vfs_lookup(p->cwd, "/dev/tty", true, &tty) == 0)
+    if (vfs_lookup(files->cwd, "/dev/tty", true, &tty) == 0)
         for (int i = 0; i < 3; i++) open_inode(tty, 2, (uint64_t)i);
     current = saved;
 }
 
-// The child's table is already a copy of the parent's; what it needs is its
-// own references to everything in it.
-void fs_files_fork(process_t *parent, process_t *child) {
-    (void)parent;
+// For fork: a table of its own, referring to the same open files.
+files_t *fs_files_copy(const files_t *from) {
+    files_t *files = kmalloc(sizeof *files);
+    memcpy(files, from, sizeof *files);
+    files->refs = 1;
     for (int fd = 0; fd < MAX_FDS; fd++)
-        if (child->fds[fd]) child->fds[fd]->refs++;
-    vfs_hold(child->cwd);
+        if (files->fds[fd]) files->fds[fd]->refs++;
+    vfs_hold(files->cwd);
+    return files;
+}
+
+void fs_files_drop(files_t *files) {
+    if (--files->refs) return;
+    for (int fd = 0; fd < MAX_FDS; fd++)
+        if (files->fds[fd]) drop(files->fds[fd]);
+    vfs_release(files->cwd);
+    kfree(files);
 }
 
 void fs_files_exec(process_t *p) {
+    if (p->files->refs > 1) {  // the new program must not go on sharing with whoever is left
+        files_t *own = fs_files_copy(p->files);
+        p->files->refs--;
+        p->files = own;
+    }
     for (int fd = 0; fd < MAX_FDS; fd++)
-        if (p->fds[fd] && p->cloexec[fd]) {
-            drop(p->fds[fd]);
-            p->fds[fd] = NULL;
+        if (p->files->fds[fd] && p->files->cloexec[fd]) {
+            drop(p->files->fds[fd]);
+            p->files->fds[fd] = NULL;
         }
-}
-
-void fs_files_close(process_t *p) {
-    for (int fd = 0; fd < MAX_FDS; fd++)
-        if (p->fds[fd]) {
-            drop(p->fds[fd]);
-            p->fds[fd] = NULL;
-        }
-    if (p->cwd) vfs_release(p->cwd);
-    p->cwd = NULL;
 }
 
 // Where a relative path given with this directory descriptor starts.
 static int base_dir(int64_t dirfd, const char *path, inode_t **out) {
     if (path[0] == '/' || dirfd == AT_FDCWD) {
-        *out = current->cwd;
+        *out = current->files->cwd;
         return 0;
     }
     open_file_t *f = dirfd >= 0 ? file_of((uint64_t)dirfd) : NULL;
@@ -182,7 +191,7 @@ int64_t fs_open(int64_t dirfd, uint64_t path, int flags, uint32_t mode) {
         inode_t *dir;
         char name[256];
         err = resolve_parent(dirfd, path, path_a, &dir, name);
-        if (!err) err = vfs_create(dir, name, S_IFREG | (mode & 0777 & ~current->umask), &inode);
+        if (!err) err = vfs_create(dir, name, S_IFREG | (mode & 0777 & ~current->files->umask), &inode);
     } else if (!err && (flags & O_CREAT) && (flags & O_EXCL)) {
         err = -EEXIST;
     }
@@ -199,7 +208,7 @@ int64_t fs_open(int64_t dirfd, uint64_t path, int flags, uint32_t mode) {
 int64_t fs_close(uint64_t fd) {
     open_file_t *f = file_of(fd);
     if (!f) return -EBADF;
-    current->fds[fd] = NULL;
+    current->files->fds[fd] = NULL;
     drop(f);
     return 0;
 }
@@ -222,7 +231,7 @@ int64_t fs_pipe(uint64_t out, int flags) {
             else { kfree(pipe->data); kfree(pipe); }
             return -EMFILE;
         }
-        current->fds[fd[end]]->pipe = pipe;
+        current->files->fds[fd[end]]->pipe = pipe;
         if (end) pipe->writers++;
         else pipe->readers++;
     }
@@ -231,15 +240,10 @@ int64_t fs_pipe(uint64_t out, int flags) {
     return 0;
 }
 
-bool fs_pipe_ready(void *object, bool write) {
-    pipe_t *pipe = object;
-    return write ? (pipe->len < PIPE_SIZE || !pipe->readers) : (pipe->len > 0 || !pipe->writers);
-}
-
 static int64_t wait_for_pipe(open_file_t *f, bool write) {
     if (f->flags & O_NONBLOCK) return -EAGAIN;
-    process_block(WAIT_PIPE, f->pipe);
-    current->wait_write = write;
+    (void)write;
+    process_block(WAIT_RETRY);  // looks again on its next turn
     return -ERESTARTSYS;
 }
 
@@ -524,7 +528,7 @@ int64_t fs_mkdir(int64_t dirfd, uint64_t path, uint32_t mode) {
     inode_t *dir;
     char name[256];
     int err = resolve_parent(dirfd, path, path_a, &dir, name);
-    return err ? err : vfs_create(dir, name, S_IFDIR | (mode & 0777 & ~current->umask), NULL);
+    return err ? err : vfs_create(dir, name, S_IFDIR | (mode & 0777 & ~current->files->umask), NULL);
 }
 
 int64_t fs_unlink(int64_t dirfd, uint64_t path, int flags) {
@@ -584,8 +588,8 @@ int64_t fs_ftruncate(uint64_t fd, uint64_t size) {
 static int64_t change_dir(inode_t *dir) {
     if (!inode_is(dir, S_IFDIR)) return -ENOTDIR;
     vfs_hold(dir);
-    vfs_release(current->cwd);
-    current->cwd = dir;
+    vfs_release(current->files->cwd);
+    current->files->cwd = dir;
     return 0;
 }
 
@@ -611,7 +615,7 @@ int64_t fs_fchdir(uint64_t fd) {
 }
 
 int64_t fs_getcwd(uint64_t buf, uint64_t size) {
-    int n = vfs_path(current->cwd, path_a, sizeof path_a);
+    int n = vfs_path(current->files->cwd, path_a, sizeof path_a);
     if (n < 0) return n;
     if ((uint64_t)n > size) return -ERANGE;
     if (!user_ok(buf, (uint64_t)n)) return -EFAULT;
@@ -630,9 +634,9 @@ int64_t fs_dup2(uint64_t fd, uint64_t to, bool cloexec) {
     open_file_t *f = file_of(fd);
     if (!f || to >= MAX_FDS) return -EBADF;
     if (fd == to) return (int64_t)to;
-    if (current->fds[to]) drop(current->fds[to]);
-    current->fds[to] = f;
-    current->cloexec[to] = cloexec;
+    if (current->files->fds[to]) drop(current->files->fds[to]);
+    current->files->fds[to] = f;
+    current->files->cloexec[to] = cloexec;
     f->refs++;
     return (int64_t)to;
 }
@@ -643,8 +647,8 @@ int64_t fs_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg) {
     switch (cmd) {
     case 0: return fs_dup(fd, arg, false);              // F_DUPFD
     case 1030: return fs_dup(fd, arg, true);            // F_DUPFD_CLOEXEC
-    case 1: return current->cloexec[fd];                   // F_GETFD
-    case 2: current->cloexec[fd] = arg & 1; return 0;      // F_SETFD
+    case 1: return current->files->cloexec[fd];                   // F_GETFD
+    case 2: current->files->cloexec[fd] = arg & 1; return 0;      // F_SETFD
     case 3: return f->flags;                            // F_GETFL
     case 4:                                             // F_SETFL: only these two can change
         f->flags = (f->flags & ~(O_APPEND | O_NONBLOCK)) | ((int)arg & (O_APPEND | O_NONBLOCK));
@@ -673,8 +677,8 @@ int64_t fs_ioctl(uint64_t fd, uint64_t request, uint64_t arg) {
 }
 
 int64_t fs_umask(uint32_t mask) {
-    uint32_t old = current->umask;
-    current->umask = mask & 0777;
+    uint32_t old = current->files->umask;
+    current->files->umask = mask & 0777;
     return old;
 }
 

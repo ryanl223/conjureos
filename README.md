@@ -44,6 +44,9 @@ What works today:
   in its own address space, through the Linux system-call interface. Several
   run at once: a timer interrupt and a scheduler share the CPU among them,
   and `fork`, `exec`, `wait`, pipes and signals work.
+- Threads: a process can have many, sharing its memory and files, with the
+  futex call that locks, condition variables and joins are built on.
+  Programs using pthreads run, as does Python's `threading`.
 - Dynamic linking: programs that use shared libraries are started through
   the real Linux dynamic linker, with the libraries coming from a root
   filesystem image made from the build machine's files. Files are mapped
@@ -64,7 +67,8 @@ Known gaps:
 - The kernel's own shell (Python) and drivers still run in kernel mode, and
   drivers poll instead of using interrupts. The one interrupt in use is the
   timer that shares the CPU among Linux programs.
-- Linux compatibility is still partial: no threads or sockets yet. File
+- Linux compatibility is still partial: no sockets or `epoll` yet, and only
+  one CPU core is used, so threads take turns rather than run in parallel. File
   locks are granted without being enforced, and changes made through a
   shared mapping of a file are not written back to it. Stopping a job with Ctrl-Z is not implemented, `ps` and `top`
   show nothing because `/proc` has no entries for individual processes, and
@@ -264,8 +268,8 @@ ConjureOS itself:
 3. ~~Processes: a timer interrupt and a scheduler, `fork`, `exec` and `wait`,
    pipes and signals. The milestone is an interactive shell.~~ Done.
 4. Dynamic linking, threads, event polling and sockets. The milestones are
-   Python, then Node or Bun. Dynamic linking is done and CPython runs;
-   threads, event polling and sockets are next.
+   Python, then Node or Bun. Dynamic linking and threads are done and
+   CPython runs; event polling and sockets are next.
 5. A fuller terminal (colour, cursor movement, a Unicode font) and storage
    that survives a reboot.
 6. Claude Code.

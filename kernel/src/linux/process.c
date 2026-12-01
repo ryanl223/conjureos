@@ -26,19 +26,26 @@
 #define MAP_ANONYMOUS       0x20
 #define MAP_FIXED_NOREPLACE 0x100000
 
-#define CLONE_VM            0x00000100
-#define CLONE_VFORK         0x00004000
-#define CLONE_THREAD        0x00010000
+#define CLONE_VM             0x00000100
+#define CLONE_FS             0x00000200
+#define CLONE_FILES          0x00000400
+#define CLONE_SIGHAND        0x00000800
+#define CLONE_VFORK          0x00004000
+#define CLONE_THREAD         0x00010000
+#define CLONE_SETTLS         0x00080000
+#define CLONE_PARENT_SETTID  0x00100000
 #define CLONE_CHILD_CLEARTID 0x00200000
-#define CLONE_CHILD_SETTID  0x01000000
+#define CLONE_CHILD_SETTID   0x01000000
 
 #define SIGCHLD 17
 #define TIMER_HZ 100
 
 process_t *current;
-static process_t *processes;  // every process, oldest first
+static process_t *processes;  // every thread, oldest first
 static process_t *initial;    // the one linux_run started; orphans become its children
 static process_t *last_run;
+static bool reap_needed;      // some thread has ended and its remains are still about
+static int exe_tgid;          // whose program /proc/self/exe names at the moment
 static int next_pid = 1;
 static bool in_user;          // between entering user mode and coming back from it
 
@@ -64,11 +71,11 @@ static uint64_t pte_flags(int prot) {
 
 // The mapping an address is in, or -1.
 static int vma_find_in(const process_t *p, uint64_t addr) {
-    int low = 0, high = p->nvmas - 1;
+    int low = 0, high = p->mm->nvmas - 1;
     while (low <= high) {
         int mid = (low + high) / 2;
-        if (addr < p->vmas[mid].start) high = mid - 1;
-        else if (addr >= p->vmas[mid].end) low = mid + 1;
+        if (addr < p->mm->vmas[mid].start) high = mid - 1;
+        else if (addr >= p->mm->vmas[mid].end) low = mid + 1;
         else return mid;
     }
     return -1;
@@ -80,32 +87,32 @@ static int vma_find(uint64_t addr) {
 
 // Where a mapping starting at addr belongs in the list.
 static int vma_position(uint64_t addr) {
-    int low = 0, high = current->nvmas;
+    int low = 0, high = current->mm->nvmas;
     while (low < high) {
         int mid = (low + high) / 2;
-        if (current->vmas[mid].start < addr) low = mid + 1;
+        if (current->mm->vmas[mid].start < addr) low = mid + 1;
         else high = mid;
     }
     return low;
 }
 
 static bool vma_insert(int at, vma_t v) {
-    if (current->nvmas == current->vma_capacity) {
-        int capacity = current->vma_capacity ? current->vma_capacity * 2 : 64;
+    if (current->mm->nvmas == current->mm->vma_capacity) {
+        int capacity = current->mm->vma_capacity ? current->mm->vma_capacity * 2 : 64;
         if (capacity > MAX_VMAS) return false;
-        current->vmas = krealloc(current->vmas, (size_t)capacity * sizeof(vma_t));
-        current->vma_capacity = capacity;
+        current->mm->vmas = krealloc(current->mm->vmas, (size_t)capacity * sizeof(vma_t));
+        current->mm->vma_capacity = capacity;
     }
-    memmove(&current->vmas[at + 1], &current->vmas[at], (size_t)(current->nvmas - at) * sizeof(vma_t));
-    current->vmas[at] = v;
-    current->nvmas++;
+    memmove(&current->mm->vmas[at + 1], &current->mm->vmas[at], (size_t)(current->mm->nvmas - at) * sizeof(vma_t));
+    current->mm->vmas[at] = v;
+    current->mm->nvmas++;
     return true;
 }
 
 static void vma_delete(int at) {
-    if (current->vmas[at].file) vfs_release(current->vmas[at].file);
-    memmove(&current->vmas[at], &current->vmas[at + 1], (size_t)(current->nvmas - at - 1) * sizeof(vma_t));
-    current->nvmas--;
+    if (current->mm->vmas[at].file) vfs_release(current->mm->vmas[at].file);
+    memmove(&current->mm->vmas[at], &current->mm->vmas[at + 1], (size_t)(current->mm->nvmas - at - 1) * sizeof(vma_t));
+    current->mm->nvmas--;
 }
 
 // Lets go of the files a list of mappings refers to.
@@ -118,8 +125,8 @@ static void vmas_release(vma_t *vmas, int count) {
 // what follows can deal in whole mappings.
 static bool vma_split(uint64_t addr) {
     int i = vma_find(addr);
-    if (i < 0 || current->vmas[i].start == addr) return true;
-    vma_t upper = current->vmas[i];
+    if (i < 0 || current->mm->vmas[i].start == addr) return true;
+    vma_t upper = current->mm->vmas[i];
     uint64_t cut = addr - upper.start;
     upper.start = addr;
     if (upper.file) {
@@ -128,13 +135,13 @@ static bool vma_split(uint64_t addr) {
     }
     if (!vma_insert(i + 1, upper)) return false;
     if (upper.file) vfs_hold(upper.file);
-    current->vmas[i].end = addr;
-    if (current->vmas[i].file_len > cut) current->vmas[i].file_len = cut;
+    current->mm->vmas[i].end = addr;
+    if (current->mm->vmas[i].file_len > cut) current->mm->vmas[i].file_len = cut;
     return true;
 }
 
 static void release_pages(uint64_t start, uint64_t end) {
-    uint64_t space = current->pml4;
+    uint64_t space = current->mm->pml4;
     for (uint64_t a = vm_next_present(space, start, end); a < end; a = vm_next_present(space, a + PAGE_SIZE, end)) {
         uint64_t phys = vm_unmap(space, a);
         if (phys) pmm_free(phys);
@@ -144,8 +151,8 @@ static void release_pages(uint64_t start, uint64_t end) {
 static bool vma_remove(uint64_t start, uint64_t end) {
     if (!vma_split(start) || !vma_split(end)) return false;
     int i = vma_position(start);
-    while (i < current->nvmas && current->vmas[i].end <= end) {
-        release_pages(current->vmas[i].start, current->vmas[i].end);
+    while (i < current->mm->nvmas && current->mm->vmas[i].end <= end) {
+        release_pages(current->mm->vmas[i].start, current->mm->vmas[i].end);
         vma_delete(i);
     }
     return true;
@@ -153,8 +160,8 @@ static bool vma_remove(uint64_t start, uint64_t end) {
 
 static bool vma_overlaps(uint64_t start, uint64_t end) {
     int i = vma_position(start);
-    if (i > 0 && current->vmas[i - 1].end > start) return true;
-    return i < current->nvmas && current->vmas[i].start < end;
+    if (i > 0 && current->mm->vmas[i - 1].end > start) return true;
+    return i < current->mm->nvmas && current->mm->vmas[i].start < end;
 }
 
 // Adds a mapping, replacing whatever was in that range. With a file, the
@@ -163,8 +170,8 @@ static bool vma_map(uint64_t start, uint64_t end, int prot, inode_t *file, uint6
     if (!vma_remove(start, end)) return false;
     int at = vma_position(start);
     // Grow a neighbour instead where possible; heaps grow a page at a time.
-    if (!file && at > 0 && current->vmas[at - 1].end == start && current->vmas[at - 1].prot == prot && !current->vmas[at - 1].file) {
-        current->vmas[at - 1].end = end;
+    if (!file && at > 0 && current->mm->vmas[at - 1].end == start && current->mm->vmas[at - 1].prot == prot && !current->mm->vmas[at - 1].file) {
+        current->mm->vmas[at - 1].end = end;
         return true;
     }
     if (!vma_insert(at, (vma_t){start, end, prot, file, offset, file_len})) return false;
@@ -178,9 +185,9 @@ static bool vma_add(uint64_t start, uint64_t end, int prot) {
 
 static bool vma_protect(uint64_t start, uint64_t end, int prot) {
     if (!vma_split(start) || !vma_split(end)) return false;
-    uint64_t space = current->pml4;
-    for (int i = vma_position(start); i < current->nvmas && current->vmas[i].end <= end; i++) {
-        vma_t *v = &current->vmas[i];
+    uint64_t space = current->mm->pml4;
+    for (int i = vma_position(start); i < current->mm->nvmas && current->mm->vmas[i].end <= end; i++) {
+        vma_t *v = &current->mm->vmas[i];
         v->prot = prot;
         // Pages already present keep their memory but get the new permissions.
         for (uint64_t a = vm_next_present(space, v->start, v->end); a < v->end; a = vm_next_present(space, a + PAGE_SIZE, v->end))
@@ -194,7 +201,7 @@ bool linux_page_fault(uint64_t addr, uint64_t error) {
     if (error & 1) return false;  // the page is there: this is a permission violation
     int i = vma_find(addr);
     if (i < 0) return false;
-    const vma_t *v = &current->vmas[i];
+    const vma_t *v = &current->mm->vmas[i];
     if (!(v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC))) return false;
     if ((error & 2) && !(v->prot & PROT_WRITE)) return false;
     uint64_t page = page_down(addr), phys = pmm_alloc(), within = page - v->start;
@@ -207,7 +214,7 @@ bool linux_page_fault(uint64_t addr, uint64_t error) {
             memcpy(phys_to_virt(phys), v->file->data + pos, n);
         }
     }
-    vm_map(current->pml4, page, phys, pte_flags(v->prot));
+    vm_map(current->mm->pml4, page, phys, pte_flags(v->prot));
     return true;
 }
 
@@ -221,8 +228,8 @@ bool process_range_ok(const process_t *p, uint64_t start, uint64_t len, bool wri
     if (start >= USER_TOP || len > USER_TOP - start) return false;
     for (uint64_t a = start; a < start + len;) {
         int i = vma_find_in(p, a);
-        if (i < 0 || !(p->vmas[i].prot & PROT_READ) || (write && !(p->vmas[i].prot & PROT_WRITE))) return false;
-        a = p->vmas[i].end;
+        if (i < 0 || !(p->mm->vmas[i].prot & PROT_READ) || (write && !(p->mm->vmas[i].prot & PROT_WRITE))) return false;
+        a = p->mm->vmas[i].end;
     }
     return true;
 }
@@ -242,9 +249,9 @@ int64_t linux_mmap(uint64_t addr, uint64_t len, int prot, int flags, int64_t fd,
     } else {
         // Any hint is ignored. A page is left unmapped after each mapping, so
         // that running off the end of one faults.
-        addr = current->mmap_next;
+        addr = current->mm->mmap_next;
         if (len > STACK_TOP - STACK_SIZE - addr) return -ENOMEM;
-        current->mmap_next += len + PAGE_SIZE;
+        current->mm->mmap_next += len + PAGE_SIZE;
     }
     if (!file) return vma_add(addr, addr + len, prot) ? (int64_t)addr : -ENOMEM;
 
@@ -265,9 +272,9 @@ int64_t linux_mremap(uint64_t old, uint64_t old_len, uint64_t new_len, int flags
     old_len = page_up(old_len);
     new_len = page_up(new_len);
     int i = vma_find(old);
-    if (i < 0 || current->vmas[i].end < old + old_len) return -EFAULT;
-    if (current->vmas[i].file) return -EINVAL;  // only anonymous memory can be resized
-    int prot = current->vmas[i].prot;
+    if (i < 0 || current->mm->vmas[i].end < old + old_len) return -EFAULT;
+    if (current->mm->vmas[i].file) return -EINVAL;  // only anonymous memory can be resized
+    int prot = current->mm->vmas[i].prot;
     if (new_len <= old_len) {
         if (new_len < old_len && !vma_remove(old + new_len, old + old_len)) return -ENOMEM;
         return (int64_t)old;
@@ -276,7 +283,7 @@ int64_t linux_mremap(uint64_t old, uint64_t old_len, uint64_t new_len, int flags
     // Grow it where it is if nothing is in the way.
     if (!vma_overlaps(old + old_len, old + new_len)) {
         if (!vma_add(old + old_len, old + new_len, prot)) return -ENOMEM;
-        if (old >= MMAP_BASE && old + new_len + PAGE_SIZE > current->mmap_next) current->mmap_next = old + new_len + PAGE_SIZE;
+        if (old >= MMAP_BASE && old + new_len + PAGE_SIZE > current->mm->mmap_next) current->mm->mmap_next = old + new_len + PAGE_SIZE;
         return (int64_t)old;
     }
     if (!(flags & 1)) return -ENOMEM;
@@ -286,8 +293,8 @@ int64_t linux_mremap(uint64_t old, uint64_t old_len, uint64_t new_len, int flags
     int64_t fresh = linux_mmap(0, new_len, prot, MAP_ANONYMOUS, -1, 0);
     if (fresh < 0) return fresh;
     for (uint64_t offset = 0; offset < old_len; offset += PAGE_SIZE) {
-        uint64_t phys = vm_unmap(current->pml4, old + offset);
-        if (phys) vm_map(current->pml4, (uint64_t)fresh + offset, phys, pte_flags(prot));
+        uint64_t phys = vm_unmap(current->mm->pml4, old + offset);
+        if (phys) vm_map(current->mm->pml4, (uint64_t)fresh + offset, phys, pte_flags(prot));
     }
     vma_remove(old, old + old_len);
     return fresh;
@@ -299,14 +306,14 @@ int64_t linux_mprotect(uint64_t addr, uint64_t len, int prot) {
 }
 
 int64_t linux_brk(uint64_t addr) {
-    if (addr < current->brk_start || addr >= MMAP_BASE) return current->brk;
-    uint64_t old_end = page_up(current->brk), new_end = page_up(addr);
+    if (addr < current->mm->brk_start || addr >= MMAP_BASE) return current->mm->brk;
+    uint64_t old_end = page_up(current->mm->brk), new_end = page_up(addr);
     if (new_end > old_end) {
-        if (vma_overlaps(old_end, new_end) || !vma_add(old_end, new_end, PROT_READ | PROT_WRITE)) return current->brk;
+        if (vma_overlaps(old_end, new_end) || !vma_add(old_end, new_end, PROT_READ | PROT_WRITE)) return current->mm->brk;
     } else if (new_end < old_end) {
         vma_remove(new_end, old_end);
     }
-    current->brk = addr;
+    current->mm->brk = addr;
     return addr;
 }
 
@@ -454,10 +461,10 @@ static uint64_t build_stack(int argc, char *const argv[], int envc, char *const 
 // the program.
 static int load_program(inode_t *program, int argc, char *const argv[], int envc, char *const envp[], struct user_regs *regs) {
     struct image main_image, linker_image = {0};
-    current->mmap_next = MMAP_BASE;
+    current->mm->mmap_next = MMAP_BASE;
     int err = map_image(program, PIE_BASE, &main_image);
     if (err) return err;
-    current->brk_start = current->brk = main_image.top;
+    current->mm->brk_start = current->mm->brk = main_image.top;
     if (main_image.interpreter) {
         inode_t *linker;
         if (vfs_lookup(vfs_root(), main_image.interpreter, true, &linker) != 0 || !inode_is(linker, S_IFREG)) {
@@ -489,6 +496,17 @@ process_t *process_find(int pid) {
     return NULL;
 }
 
+bool process_alive(const process_t *p) {
+    return p->state == PROC_RUNNABLE || p->state == PROC_BLOCKED;
+}
+
+static int live_threads(int tgid) {
+    int count = 0;
+    for (process_t *p = processes; p; p = p->next)
+        if (p->tgid == tgid && process_alive(p)) count++;
+    return count;
+}
+
 static process_t *process_new(void) {
     process_t *p = kzalloc(sizeof *p);
     p->pid = next_pid++;
@@ -505,34 +523,124 @@ static void process_free(process_t *p) {
             break;
         }
     if (last_run == p) last_run = NULL;
-    kfree(p->vmas);
     kfree(p);
 }
 
-// Gives back everything a dead process owned. What remains is the record
-// its parent collects with wait(). Must not run on the process's own page
-// tables.
-static void process_teardown(process_t *p) {
-    fs_files_close(p);
-    vm_destroy(p->pml4);
-    p->pml4 = 0;
-    vmas_release(p->vmas, p->nvmas);
-    p->nvmas = 0;
+// ---- address spaces ----
+
+static mm_t *mm_new(void) {
+    mm_t *mm = kzalloc(sizeof *mm);
+    mm->refs = 1;
+    mm->pml4 = vm_create();
+    return mm;
+}
+
+// Must not be called on the address space the CPU is using.
+static void mm_drop(mm_t *mm) {
+    if (--mm->refs) return;
+    vm_destroy(mm->pml4);
+    vmas_release(mm->vmas, mm->nvmas);
+    kfree(mm->vmas);
+    kfree(mm);
+}
+
+// For fork: the same mappings, with its own copy of every page that has
+// been touched so far.
+static mm_t *mm_copy(const mm_t *from) {
+    mm_t *mm = mm_new();
+    mm->brk_start = from->brk_start, mm->brk = from->brk, mm->mmap_next = from->mmap_next;
+    mm->vma_capacity = from->vma_capacity ? from->vma_capacity : 1;
+    mm->vmas = kmalloc((size_t)mm->vma_capacity * sizeof(vma_t));
+    mm->nvmas = from->nvmas;
+    memcpy(mm->vmas, from->vmas, (size_t)from->nvmas * sizeof(vma_t));
+    for (int i = 0; i < from->nvmas; i++) {
+        const vma_t *v = &from->vmas[i];
+        if (v->file) vfs_hold(v->file);
+        for (uint64_t a = vm_next_present(from->pml4, v->start, v->end); a < v->end; a = vm_next_present(from->pml4, a + PAGE_SIZE, v->end)) {
+            uint64_t entry = vm_entry(from->pml4, a);
+            uint64_t page = pmm_alloc();
+            memcpy(phys_to_virt(page), phys_to_virt(entry & 0x000ffffffffff000ULL), PAGE_SIZE);
+            vm_map(mm->pml4, a, page, entry & (VM_PRESENT | VM_WRITE | VM_USER | VM_NOEXEC));
+        }
+    }
+    return mm;
+}
+
+// ---- ending ----
+
+// Lets go of what a thread that has ended was using. For the last thread of
+// a process, that frees its memory and closes its files.
+static void thread_release(process_t *p) {
+    if (p->mm) mm_drop(p->mm);
+    if (p->files) fs_files_drop(p->files);
+    if (p->sighand && !--p->sighand->refs) kfree(p->sighand);
+    p->mm = NULL, p->files = NULL, p->sighand = NULL;
+}
+
+// Clears away threads that have ended. A process that has ended keeps its
+// leader's record until the parent collects it with wait().
+static void reap(void) {
+    reap_needed = false;
+    vm_activate(vm_kernel());
+    for (process_t *p = processes, *next; p; p = next) {
+        next = p->next;
+        if (p->state == PROC_DEAD) {
+            int tgid = p->tgid;
+            thread_release(p);
+            process_free(p);
+            // A process whose first thread ended before the others is over
+            // once the others are.
+            process_t *leader = process_find(tgid);
+            if (leader && leader->state == PROC_LEADER_GONE && live_threads(tgid) == 0) {
+                leader->state = PROC_ZOMBIE;
+                reap_needed = true;
+            }
+        } else if (p->state == PROC_ZOMBIE && p->sighand) {
+            thread_release(p);
+            for (process_t *q = processes; q; q = q->next)
+                if (q->ppid == p->pid) q->ppid = initial->pid;
+            signal_send(process_find(p->ppid), SIGCHLD);
+        }
+    }
+    if (reap_needed) reap();
+}
+
+void process_end(process_t *p, int wait_status) {
+    process_t *leader = process_find(p->tgid);
     for (process_t *q = processes; q; q = q->next)
-        if (q->ppid == p->pid) q->ppid = initial->pid;
-    signal_send(process_find(p->ppid), SIGCHLD);
+        if (q->tgid == p->tgid && q != leader && q->state != PROC_DEAD) q->state = PROC_DEAD;
+    leader->exit_status = wait_status;
+    leader->state = PROC_ZOMBIE;
+    reap_needed = true;
 }
 
 void process_exit(int wait_status) {
-    current->exit_status = wait_status;
-    current->state = PROC_ZOMBIE;
+    process_end(current, wait_status);
     user_leave(0);
 }
 
-void process_block(int wait, void *object) {
+void thread_exit(int status) {
+    process_t *t = current;
+    // The word a thread asked to have cleared when it ends is what
+    // pthread_join waits on.
+    if (t->clear_child_tid && process_range_ok(t, t->clear_child_tid, 4, true)) {
+        *(uint32_t *)t->clear_child_tid = 0;
+        futex_wake(t->mm, t->clear_child_tid, 1, ~0u);
+    }
+    if (live_threads(t->tgid) <= 1) process_exit((status & 0xff) << 8);
+    if (t->pid == t->tgid) {
+        t->exit_status = (status & 0xff) << 8;
+        t->state = PROC_LEADER_GONE;
+    } else {
+        t->state = PROC_DEAD;
+    }
+    reap_needed = true;
+    user_leave(0);
+}
+
+void process_block(int wait) {
     current->state = PROC_BLOCKED;
     current->wait = wait;
-    current->wait_object = object;
 }
 
 // Some drivers are built to use SSE, and a program's floating-point
@@ -562,48 +670,56 @@ void linux_kill(int signal, const char *what, uint64_t addr, uint64_t rip) {
     process_exit(signal);
 }
 
-// ---- fork, exec, wait ----
+// ---- clone, exec, wait ----
 
-int64_t process_fork(struct user_regs *r, uint64_t flags, uint64_t stack, uint64_t child_tid) {
-    if (flags & CLONE_THREAD) return -ENOSYS;  // threads come later
+// Makes a new thread or process: fork, vfork and pthread_create all come
+// here, differing in the flags that say what the new one shares with its
+// maker.
+int64_t process_clone(struct user_regs *r, uint64_t flags, uint64_t stack, uint64_t parent_tid, uint64_t child_tid, uint64_t tls) {
+    if ((flags & CLONE_THREAD) && (flags & (CLONE_VM | CLONE_SIGHAND)) != (CLONE_VM | CLONE_SIGHAND)) return -EINVAL;
     process_t *parent = current, *child = process_new();
     int pid = child->pid;
     process_t *next = child->next;
     memcpy(child, parent, sizeof *child);
     child->next = next;
     child->pid = pid;
-    child->ppid = parent->pid;
-    child->pending = 0;
-    child->vfork_done = false;
+    if (!(flags & CLONE_THREAD)) {
+        child->tgid = pid;
+        child->ppid = parent->tgid;
+    }
     child->state = PROC_RUNNABLE;
+    child->pending = 0;
+    child->vfork_done = child->restarting = child->in_sigsuspend = false;
+    child->timeout_at = 0;
+    child->clear_child_tid = 0;
     child->regs = *r;
-    child->regs.rax = 0;  // fork returns 0 in the child
+    child->regs.rax = 0;  // the new one sees the call return 0
     if (stack) child->regs.rsp = stack;
+    if (flags & CLONE_SETTLS) child->fs_base = tls;
     __asm__ volatile("fxsave %0" : "=m"(child->fpu));
 
-    // The child gets its own copy of every page the parent has touched. With
-    // CLONE_VM a real kernel would share the memory instead; a copy behaves
-    // the same for the usual case of a child that goes straight to exec.
-    child->vmas = kmalloc((size_t)(parent->vma_capacity ? parent->vma_capacity : 1) * sizeof(vma_t));
-    memcpy(child->vmas, parent->vmas, (size_t)parent->nvmas * sizeof(vma_t));
-    child->pml4 = vm_create();
-    for (int i = 0; i < parent->nvmas; i++) {
-        const vma_t *v = &parent->vmas[i];
-        if (v->file) vfs_hold(v->file);
-        for (uint64_t a = vm_next_present(parent->pml4, v->start, v->end); a < v->end; a = vm_next_present(parent->pml4, a + PAGE_SIZE, v->end)) {
-            uint64_t entry = vm_entry(parent->pml4, a);
-            uint64_t page = pmm_alloc();
-            memcpy(phys_to_virt(page), phys_to_virt(entry & 0x000ffffffffff000ULL), PAGE_SIZE);
-            vm_map(child->pml4, a, page, entry & (VM_PRESENT | VM_WRITE | VM_USER | VM_NOEXEC));
-        }
+    if (flags & CLONE_VM) child->mm->refs++;
+    else child->mm = mm_copy(parent->mm);
+    if (flags & CLONE_FILES) child->files->refs++;
+    else child->files = fs_files_copy(parent->files);
+    if (flags & CLONE_SIGHAND) {
+        child->sighand->refs++;
+    } else {
+        child->sighand = kmalloc(sizeof *child->sighand);
+        memcpy(child->sighand, parent->sighand, sizeof *child->sighand);
+        child->sighand->refs = 1;
     }
-    fs_files_fork(parent, child);
 
+    if ((flags & CLONE_PARENT_SETTID) && process_range_ok(parent, parent_tid, 4, true)) *(int *)parent_tid = pid;
     if (flags & CLONE_CHILD_CLEARTID) child->clear_child_tid = child_tid;
     if ((flags & CLONE_CHILD_SETTID) && process_range_ok(child, child_tid, 4, true)) {
-        // Written into the child's memory, which is not the active address space.
-        uint64_t entry = vm_entry(child->pml4, child_tid);
-        if (entry & VM_PRESENT) memcpy((char *)phys_to_virt(entry & 0x000ffffffffff000ULL) + (child_tid & 0xfff), &pid, 4);
+        if (flags & CLONE_VM) {
+            *(int *)child_tid = pid;
+        } else {
+            // Into the child's own memory, which is not the active address space.
+            uint64_t entry = vm_entry(child->mm->pml4, child_tid);
+            if (entry & VM_PRESENT) memcpy((char *)phys_to_virt(entry & 0x000ffffffffff000ULL) + (child_tid & 0xfff), &pid, 4);
+        }
     }
     if (flags & CLONE_VFORK) {  // the parent rests until the child has called exec or exited
         parent->state = PROC_BLOCKED;
@@ -615,7 +731,7 @@ int64_t process_fork(struct user_regs *r, uint64_t flags, uint64_t stack, uint64
 
 // Copies a NULL-terminated array of strings in from the program.
 static int copy_strings(uint64_t user_array, char ***out, int *count) {
-    enum { MAX = 1024 };
+    enum { MAX = 4096 };
     char **list = kzalloc((MAX + 4) * sizeof(char *));
     int n = 0, err = 0;
     for (; user_array && !err; n++) {
@@ -709,36 +825,50 @@ int64_t process_exec(struct user_regs *r, uint64_t path, uint64_t argv_ptr, uint
     }
 
     inode_t *program;
-    err = find_executable(name, current->cwd, false, &argv, &argc, &program, real_path);
+    err = find_executable(name, current->files->cwd, false, &argv, &argc, &program, real_path);
     if (!err) {
-        // Build the new image beside the old one, so that a program that
-        // cannot be loaded leaves its caller running.
-        uint64_t old_pml4 = current->pml4, old_brk_start = current->brk_start, old_brk = current->brk, old_mmap = current->mmap_next;
-        vma_t *old_vmas = current->vmas;
-        int old_nvmas = current->nvmas, old_capacity = current->vma_capacity;
-        current->pml4 = vm_create();
-        current->vmas = NULL;
-        current->nvmas = current->vma_capacity = 0;
-        vm_activate(current->pml4);
+        // Build the new image in an address space of its own, so that a
+        // program that cannot be loaded leaves its caller running, and so
+        // that one sharing its memory (after vfork) leaves the other's alone.
+        mm_t *old = current->mm;
+        current->mm = mm_new();
+        vm_activate(current->mm->pml4);
         struct user_regs fresh;
         err = load_program(program, argc, argv, envc, envp, &fresh);
         if (err) {
-            vm_activate(old_pml4);
-            vm_destroy(current->pml4);
-            vmas_release(current->vmas, current->nvmas);
-            kfree(current->vmas);
-            current->pml4 = old_pml4, current->vmas = old_vmas, current->nvmas = old_nvmas, current->vma_capacity = old_capacity;
-            current->brk_start = old_brk_start, current->brk = old_brk, current->mmap_next = old_mmap;
+            mm_t *failed = current->mm;
+            current->mm = old;
+            vm_activate(old->pml4);
+            mm_drop(failed);
         } else {
-            vm_destroy(old_pml4);
-            vmas_release(old_vmas, old_nvmas);
-            kfree(old_vmas);
+            mm_drop(old);
+            // Of a process with several threads only this one carries on,
+            // as the process itself.
+            process_t *leader = process_find(current->tgid);
+            for (process_t *q = processes; q; q = q->next)
+                if (q->tgid == current->tgid && q != current && q->state != PROC_DEAD) {
+                    q->state = PROC_DEAD;
+                    reap_needed = true;
+                }
+            if (leader != current) {
+                leader->pid = current->pid;
+                current->pid = current->tgid;
+                if (initial == leader) initial = current;
+            }
+            if (current->sighand->refs > 1) {
+                sighand_t *own = kmalloc(sizeof *own);
+                memcpy(own, current->sighand, sizeof *own);
+                own->refs = 1;
+                current->sighand->refs--;
+                current->sighand = own;
+            }
             *r = fresh;
             const char *base = strrchr(name, '/') ? strrchr(name, '/') + 1 : name;
             memset(current->name, 0, sizeof current->name);
             for (size_t i = 0; i < sizeof current->name - 1 && base[i]; i++) current->name[i] = base[i];
             set_exe(current, real_path);
             vfs_set_link("/proc/self/exe", real_path);
+            exe_tgid = current->tgid;
             fs_files_exec(current);
             signal_reset_for_exec(current);
             current->fs_base = 0;
@@ -758,7 +888,7 @@ int64_t process_exec(struct user_regs *r, uint64_t path, uint64_t argv_ptr, uint
 int64_t process_wait(int64_t pid, uint64_t status, int options) {
     bool any = false;
     for (process_t *p = processes; p; p = p->next) {
-        if (p->ppid != current->pid) continue;
+        if (p->pid != p->tgid || p->ppid != current->tgid) continue;  // processes, not their threads
         if (pid > 0 && p->pid != pid) continue;
         if (pid == 0 && p->pgid != current->pgid) continue;
         if (pid < -1 && p->pgid != -pid) continue;
@@ -774,7 +904,7 @@ int64_t process_wait(int64_t pid, uint64_t status, int options) {
     }
     if (!any) return -ECHILD;
     if (options & 1) return 0;  // WNOHANG
-    process_block(WAIT_CHILD, NULL);
+    process_block(WAIT_CHILD);
     return -ERESTARTSYS;
 }
 
@@ -782,22 +912,28 @@ int64_t process_wait(int64_t pid, uint64_t status, int options) {
 
 static bool has_children(const process_t *p, bool zombie_only) {
     for (process_t *q = processes; q; q = q->next)
-        if (q->ppid == p->pid && (!zombie_only || q->state == PROC_ZOMBIE)) return true;
+        if (q->ppid == p->tgid && q->pid == q->tgid && (!zombie_only || q->state == PROC_ZOMBIE)) return true;
     return false;
 }
 
-// Has whatever a blocked process was waiting for happened?
+// Has whatever a blocked thread was waiting for happened?
 static bool wait_over(process_t *p) {
     if (signal_deliverable(p)) return true;
     switch (p->wait) {
     case WAIT_CHILD: return has_children(p, true) || !has_children(p, false);
-    case WAIT_PIPE: return fs_pipe_ready(p->wait_object, p->wait_write);
     case WAIT_TTY: return tty_readable();
     case WAIT_SLEEP: return time_us() >= p->sleep_until;
     case WAIT_VFORK: {
         process_t *child = process_find(p->wait_pid);
-        return !child || child->vfork_done || child->state == PROC_ZOMBIE;
+        return !child || child->vfork_done || !process_alive(child);
     }
+    case WAIT_FUTEX:
+        if (p->futex_woken) return true;
+        if (p->sleep_until && time_us() >= p->sleep_until) {
+            p->regs.rax = (uint64_t)-ETIMEDOUT;
+            return true;
+        }
+        return false;
     case WAIT_SIGNAL: return false;
     }
     return true;  // WAIT_RETRY: let it look again
@@ -807,7 +943,7 @@ static bool wants_cpu(process_t *p) {
     return p->state == PROC_RUNNABLE || (p->state == PROC_BLOCKED && wait_over(p));
 }
 
-// Round robin: the next process after the one that ran last.
+// Round robin: the next thread after the one that ran last.
 static process_t *pick(void) {
     process_t *start = last_run && last_run->next ? last_run->next : processes;
     process_t *p = start;
@@ -834,8 +970,8 @@ void timer_interrupt(struct user_regs *r) {
     }
 }
 
-// Runs processes until the first one has exited. Returns its wait status.
-static int schedule_until_exit(process_t *first) {
+// Runs threads until the first process has exited. Returns its wait status.
+static int schedule_until_exit(void) {
     uint64_t next_poll = 0;
     for (;;) {
         uint64_t now = time_us();
@@ -844,16 +980,20 @@ static int schedule_until_exit(process_t *first) {
             poll_devices();
             tty_poll();
         }
-        if (first->state == PROC_ZOMBIE) return first->exit_status;
+        if (reap_needed) reap();
+        if (initial->state == PROC_ZOMBIE) return initial->exit_status;
         process_t *p = pick();
         if (!p) {
             cpu_pause();
             continue;
         }
         current = p;
-        vm_activate(p->pml4);
+        vm_activate(p->mm->pml4);
         if (signal_deliver(p)) {
-            if (p != last_run) vfs_set_link("/proc/self/exe", p->exe);
+            if (p->tgid != exe_tgid) {
+                vfs_set_link("/proc/self/exe", p->exe);
+                exe_tgid = p->tgid;
+            }
             wrmsr(MSR_FS_BASE, p->fs_base);
             __asm__ volatile("fxrstor %0" : : "m"(p->fpu));
             in_user = true;
@@ -863,10 +1003,6 @@ static int schedule_until_exit(process_t *first) {
         }
         current = NULL;
         last_run = p;
-        if (p->state == PROC_ZOMBIE && p->pml4) {
-            vm_activate(vm_kernel());
-            process_teardown(p);
-        }
     }
 }
 
@@ -903,18 +1039,20 @@ int linux_run(const char *name, int argc, const char *const argv[]) {
     __asm__ volatile("fxsave %0; fninit; ldmxcsr %1" : "=m"(saved_fpu) : "m"(mxcsr));
 
     process_t *p = initial = process_new();
-    p->pgid = p->sid = p->pid;
-    p->umask = 022;
+    p->tgid = p->pgid = p->sid = p->pid;
     const char *base = strrchr(name, '/') ? strrchr(name, '/') + 1 : name;
     for (size_t i = 0; i < sizeof p->name - 1 && base[i]; i++) p->name[i] = base[i];
     set_exe(p, real_path);
+    exe_tgid = 0;
     __asm__ volatile("fxsave %0" : "=m"(p->fpu));
-    p->pml4 = vm_create();
+    p->mm = mm_new();
+    p->sighand = kzalloc(sizeof *p->sighand);
+    p->sighand->refs = 1;
     tty_reset(p->pgid);
     fs_files_init(p);
 
     current = p;
-    vm_activate(p->pml4);
+    vm_activate(p->mm->pml4);
     err = load_program(program, argc, args, sizeof env / sizeof env[0], (char *const *)env, &p->regs);
     current = NULL;
     vfs_release(program);
@@ -924,7 +1062,7 @@ int linux_run(const char *name, int argc, const char *const argv[]) {
     if (!err) {
         console_escape_key(true);
         apic_timer_start(TIMER_HZ);
-        int wait_status = schedule_until_exit(p);
+        int wait_status = schedule_until_exit();
         apic_timer_stop();
         console_escape_key(false);
         fbcon_reset_modes();
@@ -935,14 +1073,11 @@ int linux_run(const char *name, int argc, const char *const argv[]) {
     // Whatever is left of the session goes with it.
     vm_activate(vm_kernel());
     while (processes) {
-        process_t *q = processes;
-        if (q->pml4) {
-            q->state = PROC_ZOMBIE;
-            process_teardown(q);
-        }
-        process_free(q);
+        thread_release(processes);
+        process_free(processes);
     }
     initial = NULL;
+    reap_needed = false;
     __asm__ volatile("fxrstor %0" : : "m"(saved_fpu));
     return status;
 }

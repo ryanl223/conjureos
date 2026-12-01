@@ -55,7 +55,8 @@ static int64_t sys_clock_gettime(uint64_t clock, uint64_t out) {
     if (!user_ok(out, 16)) return -EFAULT;
     uint64_t us = time_us();
     // Clock 0 is the wall clock; the rest count from boot.
-    int64_t ts[2] = {(int64_t)(clock == 0 ? rtc_now() : us / 1000000), (int64_t)(us % 1000000) * 1000};
+    if (clock == 0 || clock == 5) us = rtc_now_us();  // CLOCK_REALTIME and its coarse variant
+    int64_t ts[2] = {(int64_t)(us / 1000000), (int64_t)(us % 1000000) * 1000};
     memcpy((void *)out, ts, sizeof ts);
     return 0;
 }
@@ -72,7 +73,7 @@ static int64_t wait_or_time_out(int64_t timeout_us) {
             return 0;
         }
     }
-    process_block(WAIT_RETRY, NULL);
+    process_block(WAIT_RETRY);
     return -ERESTARTSYS;
 }
 
@@ -222,13 +223,13 @@ void syscall_dispatch(struct user_regs *r) {
     // After a fork the child goes first: it is usually about to become
     // another program, and its parent usually expects that to have happened.
     case SYS_fork:
-        ret = process_fork(r, 0, 0, 0);
+        ret = process_clone(r, 0, 0, 0, 0, 0);
         yield = ret > 0;
         break;
-    case SYS_vfork: ret = process_fork(r, 0x4100, 0, 0); break;  // CLONE_VM | CLONE_VFORK
-    case SYS_clone:
-        ret = process_fork(r, a, b, d);
-        yield = ret > 0;
+    case SYS_vfork: ret = process_clone(r, 0x4100, 0, 0, 0, 0); break;  // CLONE_VM | CLONE_VFORK
+    case SYS_clone:  // (flags, stack, where to note the id for the parent, the same for the child, thread-local storage)
+        ret = process_clone(r, a, b, c, d, e);
+        yield = ret > 0 && !(a & 0x10000);  // a new process goes first; a new thread waits its turn
         break;
     case SYS_clone3: ret = -ENOSYS; break;  // the C library falls back to clone
     case SYS_execve: ret = process_exec(r, a, b, c); break;
@@ -236,8 +237,10 @@ void syscall_dispatch(struct user_regs *r) {
         if (d && user_ok(d, 144)) memset((void *)d, 0, 144);  // resource usage: none recorded
         ret = process_wait((int64_t)(int)a, b, (int)c);
         break;
-    case SYS_exit: case SYS_exit_group: process_exit((int)(a & 0xff) << 8);
-    case SYS_getpid: case SYS_gettid: ret = current->pid; break;
+    case SYS_exit: thread_exit((int)a);
+    case SYS_exit_group: process_exit((int)(a & 0xff) << 8);
+    case SYS_getpid: ret = current->tgid; break;
+    case SYS_gettid: ret = current->pid; break;
     case SYS_getppid: ret = current->ppid; break;
     case SYS_getpgrp: ret = current->pgid; break;
     case SYS_getpgid: case SYS_getsid: {
@@ -247,12 +250,13 @@ void syscall_dispatch(struct user_regs *r) {
     }
     case SYS_setpgid: {
         process_t *p = a ? process_find((int)a) : current;
-        if (!p || (p != current && p->ppid != current->pid)) { ret = -ESRCH; break; }
-        p->pgid = b ? (int)b : p->pid;
+        if (!p || (p->tgid != current->tgid && p->ppid != current->tgid)) { ret = -ESRCH; break; }
+        for (process_t *q = process_first(); q; q = q->next)
+            if (q->tgid == p->tgid) q->pgid = b ? (int)b : p->tgid;
         ret = 0;
         break;
     }
-    case SYS_setsid: ret = current->sid = current->pgid = current->pid; break;
+    case SYS_setsid: ret = current->sid = current->pgid = current->tgid; break;
     case SYS_set_tid_address:
         current->clear_child_tid = a;
         ret = current->pid;
@@ -284,14 +288,14 @@ void syscall_dispatch(struct user_regs *r) {
     case SYS_rt_sigsuspend: ret = signal_suspend(a); break;
     case SYS_rt_sigreturn: ret = signal_return(r); break;
     case SYS_kill: ret = signal_kill((int64_t)(int)a, (int)b); break;
-    case SYS_tkill: ret = signal_kill((int64_t)(int)a, (int)b); break;
-    case SYS_tgkill: ret = signal_kill((int64_t)(int)b, (int)c); break;
+    case SYS_tkill: ret = signal_kill_thread((int)a, (int)b); break;
+    case SYS_tgkill: ret = signal_kill_thread((int)b, (int)c); break;
     case SYS_pause:  // until a signal handler has run; the mask stays as it is
         if (!current->in_sigsuspend) {
             current->saved_blocked = current->blocked;
             current->in_sigsuspend = true;
         }
-        process_block(WAIT_SIGNAL, NULL);
+        process_block(WAIT_SIGNAL);
         ret = -ERESTARTSYS;
         break;
 
@@ -327,10 +331,8 @@ void syscall_dispatch(struct user_regs *r) {
     case SYS_getpriority: ret = 20; break;
     case SYS_rseq: ret = -ENOSYS; break;  // optional; the C library copes without
     case SYS_futex:
-        // Without threads nobody is ever waiting, so a wake-up has nobody to wake.
-        if ((b & 0x7f) == 1) { ret = 0; break; }
-        unimplemented(r);
-        ret = -ENOSYS;
+        ret = futex_call(a, (int)b, (uint32_t)c, d, e, (uint32_t)f);
+        if (ret == -ENOSYS) unimplemented(r);
         break;
     case SYS_sched_getaffinity:
         if (b < 8 || !user_ok(c, b)) { ret = -EINVAL; break; }
@@ -394,7 +396,8 @@ void syscall_dispatch(struct user_regs *r) {
     case SYS_gettimeofday:
         if (a) {
             if (!user_ok(a, 16)) { ret = -EFAULT; break; }
-            int64_t tv[2] = {(int64_t)rtc_now(), (int64_t)(time_us() % 1000000)};
+            uint64_t us = rtc_now_us();
+            int64_t tv[2] = {(int64_t)(us / 1000000), (int64_t)(us % 1000000)};
             memcpy((void *)a, tv, sizeof tv);
         }
         ret = 0;
@@ -411,7 +414,7 @@ void syscall_dispatch(struct user_regs *r) {
     case SYS_clock_nanosleep: {  // (clock, flags, time, remaining); flag 1: the time is a moment, not a length
         if (!user_ok(c, 16)) { ret = -EFAULT; break; }
         int64_t us = user_time(c, 1000, 1);
-        if (b & 1) us -= a == 0 ? (int64_t)rtc_now() * 1000000 : (int64_t)time_us();
+        if (b & 1) us -= a == 0 ? (int64_t)rtc_now_us() : (int64_t)time_us();
         if (us > 0) process_sleep(time_us() + (uint64_t)us);
         ret = 0;
         break;

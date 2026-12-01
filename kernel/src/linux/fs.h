@@ -6,13 +6,13 @@
 // Every call returns a result or a negative errno, as the system call does.
 
 struct process;
-void fs_files_init(struct process *p);   // descriptors 0-2 on the terminal, working directory /
-void fs_files_fork(struct process *parent, struct process *child);
-void fs_files_exec(struct process *p);   // closes what is marked close-on-exec
-void fs_files_close(struct process *p);  // closes everything
+struct files;
+void fs_files_init(struct process *p);              // descriptors 0-2 on the terminal, working directory /
+struct files *fs_files_copy(const struct files *from);
+void fs_files_drop(struct files *files);            // closes everything, if nobody else is using them
+void fs_files_exec(struct process *p);              // closes what is marked close-on-exec
 
 int64_t fs_pipe(uint64_t out, int flags);
-bool fs_pipe_ready(void *pipe, bool write);  // would a read or write on it get anywhere now?
 int fs_poll_events(uint64_t fd);             // POLLIN, POLLOUT, ... as they stand now
 
 int64_t fs_open(int64_t dirfd, uint64_t path, int flags, uint32_t mode);

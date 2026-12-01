@@ -53,3 +53,7 @@ void rtc_init(void) {
 uint64_t rtc_now(void) {
     return boot_unix + (time_us() - boot_us) / 1000000;
 }
+
+uint64_t rtc_now_us(void) {
+    return boot_unix * 1000000 + (time_us() - boot_us);
+}

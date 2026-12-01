@@ -126,7 +126,7 @@ int64_t tty_read(void *buf, uint64_t len) {
     tty_poll();
     if (!tty_readable()) {
         if (!(tio.lflag & ICANON) && tio.cc[VMIN] == 0) return 0;  // asked not to wait
-        process_block(WAIT_TTY, NULL);
+        process_block(WAIT_TTY);
         return -ERESTARTSYS;
     }
     uint64_t n = 0;

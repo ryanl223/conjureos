@@ -3,12 +3,13 @@
 #include <stdint.h>
 #include "linux/vfs.h"
 
-// Running unmodified Linux programs: processes, their memory, and the
-// scheduler. Signals are in signal.c, the terminal in tty.c, files in fs.c.
+// Running unmodified Linux programs: processes and threads, their memory,
+// and the scheduler. Signals are in signal.c, the terminal in tty.c, files
+// in fs.c, and the locks threads wait on in futex.c.
 
 #define USER_TOP 0x0000800000000000ULL  // the user half of the address space ends here
 #define MAX_VMAS 65536
-#define MAX_FDS  256
+#define MAX_FDS  1024
 #define NSIG     64
 
 // Internal results of a system call handler, never seen by programs.
@@ -38,24 +39,63 @@ struct sigaction_k {
     uint64_t handler, flags, restorer, mask;
 };
 
-enum { PROC_RUNNABLE, PROC_BLOCKED, PROC_ZOMBIE };
+// What threads of one process share. Each is counted, and goes when the
+// last thread using it does.
 
-// What a blocked process is waiting for.
-enum { WAIT_NONE, WAIT_CHILD, WAIT_PIPE, WAIT_TTY, WAIT_SLEEP, WAIT_VFORK, WAIT_SIGNAL, WAIT_RETRY };
+// An address space.
+typedef struct mm {
+    int refs;
+    uint64_t pml4;
+    vma_t *vmas;  // sorted by address, never overlapping
+    int nvmas, vma_capacity;
+    uint64_t brk_start, brk, mmap_next;
+} mm_t;
 
+// Open files and the working directory.
+typedef struct files {
+    int refs;
+    struct open_file *fds[MAX_FDS];
+    bool cloexec[MAX_FDS];
+    inode_t *cwd;
+    uint32_t umask;
+} files_t;
+
+// What each signal does.
+typedef struct sighand {
+    int refs;
+    struct sigaction_k actions[NSIG + 1];
+} sighand_t;
+
+enum {
+    PROC_RUNNABLE,
+    PROC_BLOCKED,
+    PROC_ZOMBIE,       // a process that has ended and waits for its parent to ask how
+    PROC_DEAD,         // a thread that has ended; removed at the next opportunity
+    PROC_LEADER_GONE,  // the first thread of a process, ended while others carry on
+};
+
+// What a blocked thread is waiting for.
+enum { WAIT_NONE, WAIT_CHILD, WAIT_TTY, WAIT_SLEEP, WAIT_VFORK, WAIT_SIGNAL, WAIT_FUTEX, WAIT_RETRY };
+
+// One thread. A process is one or more of these with the same tgid; the
+// thread whose pid equals it is the leader, and stands for the process
+// where one is waited for or signalled.
 typedef struct process {
     struct process *next;
-    int pid, ppid, pgid, sid;
+    int pid;   // of this thread
+    int tgid;  // of the process: what getpid() reports
+    int ppid, pgid, sid;
     int state;
     int exit_status;  // in the encoding wait() reports: exit code << 8, or the signal that killed it
     char name[64];
     char exe[512];    // what /proc/self/exe says while this process runs
 
     int wait;
-    void *wait_object;
-    bool wait_write;
     int wait_pid;
-    uint64_t sleep_until;  // WAIT_SLEEP
+    uint64_t sleep_until;  // WAIT_SLEEP, and WAIT_FUTEX when it has a time limit (0: none)
+    uint64_t futex_addr;   // WAIT_FUTEX: the word waited on, which bits of it, and whether it has been woken
+    uint32_t futex_bits;
+    bool futex_woken;
     uint64_t timeout_at;   // deadline of a restarting call that has a timeout; 0 if none
     bool restarting;       // blocked inside a system call that will be run again
     bool vfork_done;       // has called exec, for a parent waiting in vfork
@@ -64,24 +104,16 @@ typedef struct process {
     uint8_t fpu[512] __attribute__((aligned(16)));
     uint64_t fs_base;
 
-    uint64_t pml4;
-    vma_t *vmas;  // sorted by address, never overlapping
-    int nvmas, vma_capacity;
-    uint64_t brk_start, brk, mmap_next;
-
-    struct open_file *fds[MAX_FDS];
-    bool cloexec[MAX_FDS];
-    inode_t *cwd;
-    uint32_t umask;
-
-    struct sigaction_k actions[NSIG + 1];
+    mm_t *mm;
+    files_t *files;
+    sighand_t *sighand;
     uint64_t pending, blocked;
     uint64_t saved_blocked;  // the mask to return to after sigsuspend
     bool in_sigsuspend;
     uint64_t clear_child_tid;
 } process_t;
 
-extern process_t *current;  // the process whose system call or fault is being handled
+extern process_t *current;  // the thread whose system call or fault is being handled
 
 void linux_init(void);
 
@@ -99,11 +131,14 @@ _Noreturn void linux_kill(int signal, const char *what, uint64_t addr, uint64_t 
 // Processes.
 process_t *process_first(void);
 process_t *process_find(int pid);
-_Noreturn void process_exit(int wait_status);          // the current process
-void process_block(int wait, void *object);            // then return -ERESTARTSYS
+_Noreturn void process_exit(int wait_status);          // the current process, all its threads
+_Noreturn void thread_exit(int status);                // the current thread only
+void process_end(process_t *p, int wait_status);       // the process p belongs to
+bool process_alive(const process_t *p);                // a thread that has not ended
+void process_block(int wait);                          // then return -ERESTARTSYS
 void process_sleep(uint64_t until);                    // the call completes; the process rests
 void process_poll(void);                               // gives the device drivers and the terminal a turn
-int64_t process_fork(struct user_regs *r, uint64_t flags, uint64_t stack, uint64_t child_tid);
+int64_t process_clone(struct user_regs *r, uint64_t flags, uint64_t stack, uint64_t parent_tid, uint64_t child_tid, uint64_t tls);
 int64_t process_exec(struct user_regs *r, uint64_t path, uint64_t argv, uint64_t envp);
 int64_t process_wait(int64_t pid, uint64_t status, int options);
 bool process_range_ok(const process_t *p, uint64_t start, uint64_t len, bool write);
@@ -115,8 +150,13 @@ int64_t linux_mremap(uint64_t addr, uint64_t old_len, uint64_t new_len, int flag
 int64_t linux_mprotect(uint64_t addr, uint64_t len, int prot);
 int64_t linux_brk(uint64_t addr);
 
+// Futexes: the kernel's half of the locks and condition variables threads use.
+int64_t futex_call(uint64_t addr, int op, uint32_t value, uint64_t timeout, uint64_t addr2, uint32_t value3);
+int futex_wake(const mm_t *mm, uint64_t addr, uint32_t count, uint32_t bits);
+
 // Signals.
-void signal_send(process_t *p, int sig);
+void signal_send(process_t *p, int sig);               // to the process p belongs to
+void signal_send_thread(process_t *t, int sig);        // to that thread
 int signal_send_group(int pgid, int sig);              // returns how many processes got it
 bool signal_deliverable(const process_t *p);
 bool signal_deliver(process_t *p);                     // false if the signal ended the process
@@ -127,6 +167,7 @@ int64_t signal_pending(uint64_t out);
 int64_t signal_suspend(uint64_t mask);
 int64_t signal_return(struct user_regs *r);
 int64_t signal_kill(int64_t pid, int sig);
+int64_t signal_kill_thread(int tid, int sig);
 
 // The terminal.
 void tty_reset(int pgid);

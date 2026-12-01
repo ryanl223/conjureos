@@ -122,6 +122,7 @@ BOOT_FILES  += py/anthropic-api-key.txt
 endif
 
 .PHONY: all run clean distclean FORCE
+.SECONDARY:  # keep the built test programs; they are not throwaway intermediates
 ESP_FILES = $(ESP)/boot/conjure.elf $(ESP)/boot/limine/limine.conf $(ESP)/EFI/BOOT/BOOTX64.EFI $(ESP_SCRIPTS)
 
 all: $(IMAGE)
@@ -149,7 +150,7 @@ $(BUILD)/user/tiny: user/tiny.c
 
 $(BUILD)/user/%: user/%.c
 	@mkdir -p $(dir $@)
-	gcc -O2 -static -o $@ $<
+	gcc -O2 -static -o $@ $< -lpthread
 
 # The same programs linked the usual way, against shared libraries.
 $(BUILD)/user/%-dyn: user/%.c
