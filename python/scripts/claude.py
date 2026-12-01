@@ -3,13 +3,8 @@
 #
 #   conjure.run('claude')
 #
-# It reaches Claude in one of two ways, whichever the boot volume is set up
-# for (the README says how):
-#
-# - with an Anthropic API key, straight to the Messages API (there is no
-#   Anthropic SDK for MicroPython, so this speaks HTTP itself);
-# - with no key, through the bridge that "make run" starts on the host, which
-#   passes each message to the Claude Code installed there.
+# Needs an Anthropic API key on the boot volume; the README says how. There is
+# no Anthropic SDK for MicroPython, so this speaks to the Messages API directly.
 import io
 import json
 import sys
@@ -21,8 +16,6 @@ MODEL = "claude-opus-5-5"
 EFFORT = "medium"  # low, medium, high, xhigh or max: how hard it thinks
 MAX_TOKENS = 16000
 KEY_FILE = "anthropic-api-key.txt"
-BRIDGE_FILE = "claude-bridge.txt"  # holds the token the host's bridge expects
-BRIDGE_PORT = 8765
 
 SYSTEM = """You are Claude, running as a chat assistant inside ConjureOS, a small \
 operating system written from scratch. The person is typing at its console: a \
@@ -72,30 +65,6 @@ def _api_key():
         return None
 
 
-def _bridge_token():
-    try:
-        return conjure.read(BRIDGE_FILE).decode().strip()
-    except OSError:
-        return None
-
-
-def _send_to_bridge(prompt, session):
-    # In a virtual machine the host is the gateway.
-    host = conjure.net()[1]
-    body = json.dumps({"prompt": prompt, "session": session, "system": SYSTEM}).encode()
-    status, headers, data = https.request("POST", host, "/ask", {
-        "x-bridge-token": _bridge_token(),
-        "content-type": "application/json",
-    }, body, port=BRIDGE_PORT, secure=False)
-    try:
-        reply = json.loads(data)
-    except ValueError:
-        raise ApiError("the bridge answered HTTP %d with something that is not JSON" % status)
-    if status != 200:
-        raise ApiError(reply.get("error", "HTTP %d" % status))
-    return reply
-
-
 def _send(messages):
     body = json.dumps({
         "model": MODEL,
@@ -124,23 +93,15 @@ def _send(messages):
 
 
 class Chat:
-    def __init__(self, bridge=False):
-        self.bridge = bridge  # go through Claude Code on the host, not the API
-        self.session = None   # with the bridge, Claude Code keeps the conversation
-        self.messages = []    # with the API, we do
-        self.code = None      # the most recent program Claude wrote
-        self.error = None     # what happened when it was last run, if it failed
+    def __init__(self):
+        self.messages = []
+        self.code = None   # the most recent program Claude wrote
+        self.error = None  # what happened when it was last run, if it failed
 
     def ask(self, text):
         """Sends a message and returns (reply text, note); note is None or a remark to show."""
         if self.error:
             text += "\n\n[Running your last program failed with:\n" + self.error + "]"
-        if self.bridge:
-            reply = _send_to_bridge(text, self.session)
-            self.session = reply.get("session") or self.session
-            self.error = None
-            self.code = _last_code_block(reply["text"]) or self.code
-            return reply["text"], None
         self.messages.append({"role": "user", "content": text})
         try:
             reply = _send(self.messages)
@@ -220,22 +181,16 @@ def _show(text):
 
 
 def chat():
+    if not _api_key():
+        print("No API key found. Put one in local/" + KEY_FILE + " (or set ANTHROPIC_API_KEY)")
+        print("on the machine that builds ConjureOS, then build and boot again.")
+        return
     if conjure.net() is None:
         print("There is no network connection.")
         return
-    if _api_key():
-        bridge = False
-        print("Claude (%s) on ConjureOS." % MODEL)
-    elif _bridge_token():
-        bridge = True
-        print("Claude on ConjureOS, through Claude Code on the host.")
-    else:
-        print("No way to reach Claude is set up. On the machine that builds ConjureOS, either")
-        print("install Claude Code and use 'make run', or provide an API key: put it in")
-        print("local/" + KEY_FILE + " or set ANTHROPIC_API_KEY. Then build and boot again.")
-        return
+    print("Claude (%s) on ConjureOS." % MODEL)
     print("/run runs the last program it wrote, /new starts over, /quit leaves.")
-    session = Chat(bridge)
+    session = Chat()
     while True:
         try:
             line = input("you> ").strip()
@@ -247,7 +202,7 @@ def chat():
         if line == "/quit":
             break
         if line == "/new":
-            session = Chat(bridge)
+            session = Chat()
             print("Started a new conversation.")
         elif line == "/run":
             session.run_code()

@@ -87,15 +87,6 @@ BOOT_FILES  += anthropic-api-key.txt
 endif
 
 .PHONY: all run clean distclean FORCE
-# With no API key, the Claude client goes through the Claude Code installed on
-# this machine instead: "make run" starts tools/claude-bridge.py, and the two
-# share a random token so that nothing else on this machine can use the bridge.
-BRIDGE_TOKEN := $(ESP)/boot/py/claude-bridge.txt
-ifneq ($(shell command -v claude 2>/dev/null),)
-ESP_SCRIPTS += $(BRIDGE_TOKEN)
-BOOT_FILES  += claude-bridge.txt
-endif
-
 ESP_FILES = $(ESP)/boot/conjure.elf $(ESP)/boot/limine/limine.conf $(ESP)/EFI/BOOT/BOOTX64.EFI $(ESP_SCRIPTS)
 
 all: $(IMAGE)
@@ -106,12 +97,7 @@ $(IMAGE): $(ESP_FILES) remove-stale-key tools/mkimage.py
 	python3 tools/mkimage.py $(ESP) $@
 
 run: all $(BUILD)/ovmf_vars.fd
-	@if [ -f $(BRIDGE_TOKEN) ]; then \
-	    python3 tools/claude-bridge.py $(BRIDGE_TOKEN) > $(BUILD)/claude-bridge.log 2>&1 & bridge=$$!; \
-	fi; \
-	$(QEMU) $(QEMU_FLAGS) $(QEMU_EXTRA); status=$$?; \
-	[ -z "$$bridge" ] || kill $$bridge 2>/dev/null; \
-	exit $$status
+	$(QEMU) $(QEMU_FLAGS) $(QEMU_EXTRA)
 
 $(BUILD)/obj/%.o: %.c Makefile
 	@mkdir -p $(dir $@)
@@ -156,10 +142,6 @@ $(ESP)/boot/py/ca-certificates.crt: $(CA_BUNDLE)
 $(API_KEY_FILE): FORCE
 	@mkdir -p $(dir $@)
 	@if [ -n "$$ANTHROPIC_API_KEY" ]; then printf '%s' "$$ANTHROPIC_API_KEY" > $@; else cp local/anthropic-api-key.txt $@; fi
-
-$(BRIDGE_TOKEN):
-	@mkdir -p $(dir $@)
-	@python3 -c "import secrets; print(secrets.token_hex(16))" > $@
 
 .PHONY: remove-stale-key
 remove-stale-key:
