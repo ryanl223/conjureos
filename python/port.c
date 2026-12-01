@@ -38,7 +38,8 @@ const char conjure_help_text[] =
     "  conjure.scripts()      list the Python scripts on the boot volume\n"
     "  conjure.run('rain')    run one of them\n"
     "  conjure.ember()        play Ember, the built-in game\n"
-    "  conjure.exec('hello')  run a Linux program from the boot volume\n"
+    "  conjure.exec('ls', '/') run a Linux program\n"
+    "  open('/tmp/x', 'w')    files work as in Python; they live in memory\n"
     "  conjure.run('claude')  chat with Claude; it can write programs to run here\n"
     "  help(conjure)          what the conjure module offers\n"
     "  help('modules')        everything that can be imported\n"
@@ -151,13 +152,10 @@ void conjure_vm_hook(void) {
     if ((++calls & 0xff) == 0) poll_if_due();
 }
 
-// ---- importing: scripts are files the bootloader loaded for us ----
+// ---- importing: modules are files in the filesystem ----
 
 static const char *find_script(const char *path, uint64_t *size) {
-    while (*path == '.' || *path == '/') path++;
-    for (unsigned i = 0; i < boot_file_count(); i++)
-        if (strcmp(boot_file_name(i), path) == 0) return boot_file_data(i, size);
-    return NULL;
+    return (const char *)conjure_find_file(path, size);
 }
 
 mp_import_stat_t mp_import_stat(const char *path) {
@@ -209,13 +207,6 @@ double log2(double x) {
     return log(x) * 1.44269504088896340736;  // 1 / ln 2
 }
 
-// open() exists as a name because the io module refers to it, but there is
-// no filesystem behind it yet.
-static mp_obj_t conjure_open(size_t n_args, const mp_obj_t *args, mp_map_t *kwargs) {
-    (void)n_args, (void)args, (void)kwargs;
-    mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("there is no filesystem yet"));
-}
-MP_DEFINE_CONST_FUN_OBJ_KW(mp_builtin_open_obj, 1, conjure_open);
 
 // ---- entry ----
 

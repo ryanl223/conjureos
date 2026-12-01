@@ -6,6 +6,7 @@
 #include "idt.h"
 #include "lib.h"
 #include "linux/process.h"
+#include "linux/vfs.h"
 #include "mm.h"
 #include "net/nic.h"
 #include "pci.h"
@@ -28,6 +29,7 @@ void kmain(void) {
     time_init();
     rtc_init();
     mm_init();
+    vfs_init();
     linux_init();
     pci_init();
 

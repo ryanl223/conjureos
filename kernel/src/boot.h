@@ -16,4 +16,5 @@ uint64_t boot_stack_size(void);  // what the bootloader actually gave us
 // the last component of the path.
 unsigned boot_file_count(void);
 const char *boot_file_name(unsigned index);
+const char *boot_file_path(unsigned index);  // as on the boot volume, e.g. /boot/bin/hello
 const void *boot_file_data(unsigned index, uint64_t *size);

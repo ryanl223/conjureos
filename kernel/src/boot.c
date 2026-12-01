@@ -67,6 +67,10 @@ const char *boot_file_name(unsigned index) {
     return name;
 }
 
+const char *boot_file_path(unsigned index) {
+    return module_request.response->modules[index]->path;
+}
+
 const void *boot_file_data(unsigned index, uint64_t *size) {
     struct limine_file *f = module_request.response->modules[index];
     *size = f->size;

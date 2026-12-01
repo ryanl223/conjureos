@@ -14,10 +14,11 @@ struct user_regs {
 
 void linux_init(void);
 
-// Loads a statically linked x86-64 Linux executable from memory and runs it
-// until it exits. Returns its exit status (128 + signal number if it was
-// killed), or a negative errno if it could not be started.
-int linux_run(const char *name, const void *image, uint64_t size, int argc, const char *const argv[]);
+// Runs a statically linked x86-64 Linux executable until it exits. The name
+// is a path, or a bare name to look for in /bin and /usr/bin. Returns the
+// exit status (128 + signal number if it was killed), or a negative errno if
+// it could not be started.
+int linux_run(const char *name, int argc, const char *const argv[]);
 
 // From the page fault handler: true if the fault was an ordinary first touch
 // of the process's memory and has been dealt with.
@@ -35,9 +36,8 @@ _Noreturn void linux_exit(int status);
 
 // Memory calls, used by the system-call layer. Each returns an address or a
 // negative errno.
-int64_t linux_mmap(uint64_t addr, uint64_t len, int prot, int flags);
+int64_t linux_mmap(uint64_t addr, uint64_t len, int prot, int flags, int64_t fd, uint64_t offset);
 int64_t linux_munmap(uint64_t addr, uint64_t len);
 int64_t linux_mprotect(uint64_t addr, uint64_t len, int prot);
 int64_t linux_brk(uint64_t addr);
 const char *linux_name(void);
-void linux_syscall_reset(void);  // forget terminal input left over from the last program

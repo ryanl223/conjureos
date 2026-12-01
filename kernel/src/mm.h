@@ -8,11 +8,17 @@ void mm_init(void);
 // One zeroed 4 KiB page of physical memory. Panics when memory runs out.
 uint64_t pmm_alloc(void);
 void pmm_free(uint64_t phys);
+uint64_t pmm_total_kb(void);
+uint64_t pmm_free_kb(void);
 
 // All RAM is mapped at a fixed offset; device memory is too once it has been
 // through map_mmio().
 void *phys_to_virt(uint64_t phys);
 void *map_mmio(uint64_t phys, uint64_t size);
+
+// Adds memory to the end of the kernel heap region and returns where the new
+// part starts. For heap.c.
+void *kheap_extend(uint64_t bytes);
 
 // Address spaces. Each is a top-level page table: its upper half is the
 // kernel's, shared by all of them; its lower half belongs to one process.

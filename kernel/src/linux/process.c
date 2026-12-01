@@ -4,6 +4,7 @@
 #include "io.h"
 #include "lib.h"
 #include "linux/errno.h"
+#include "linux/fs.h"
 #include "mm.h"
 
 // The user half of the address space: the lower 128 TiB.
@@ -162,10 +163,15 @@ bool linux_owns_fault(uint64_t addr, bool from_user) {
 
 // ---- memory system calls ----
 
-int64_t linux_mmap(uint64_t addr, uint64_t len, int prot, int flags) {
+int64_t linux_mmap(uint64_t addr, uint64_t len, int prot, int flags, int64_t fd, uint64_t offset) {
     if (!len || len > USER_TOP) return -EINVAL;
     len = page_up(len);
-    if (!(flags & MAP_ANONYMOUS)) return -ENODEV;  // files cannot be mapped yet
+    inode_t *file = NULL;
+    if (!(flags & MAP_ANONYMOUS)) {
+        file = fs_regular_file((uint64_t)fd);
+        if (!file) return -ENODEV;
+        if (offset & (PAGE_SIZE - 1)) return -EINVAL;
+    }
     if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
         if ((addr & (PAGE_SIZE - 1)) || addr >= USER_TOP || len > USER_TOP - addr) return -EINVAL;
         if ((flags & MAP_FIXED_NOREPLACE) && vma_overlaps(addr, addr + len)) return -EEXIST;
@@ -176,7 +182,17 @@ int64_t linux_mmap(uint64_t addr, uint64_t len, int prot, int flags) {
         if (len > STACK_TOP - STACK_SIZE - addr) return -ENOMEM;
         proc.mmap_next += len + PAGE_SIZE;
     }
-    return vma_add(addr, addr + len, prot) ? (int64_t)addr : -ENOMEM;
+    if (!file) return vma_add(addr, addr + len, prot) ? (int64_t)addr : -ENOMEM;
+
+    // A file mapping gets its own copy of that part of the file, made now.
+    // Changes are therefore never written back, even for a shared mapping.
+    if (!vma_add(addr, addr + len, PROT_READ | PROT_WRITE)) return -ENOMEM;
+    if (offset < file->size) {
+        uint64_t n = file->size - offset < len ? file->size - offset : len;
+        memcpy((void *)addr, file->data + offset, n);
+    }
+    if (prot != (PROT_READ | PROT_WRITE)) vma_protect(addr, addr + len, prot);
+    return (int64_t)addr;
 }
 
 int64_t linux_munmap(uint64_t addr, uint64_t len) {
@@ -346,11 +362,20 @@ void linux_init(void) {
     wrmsr(MSR_SFMASK, 0x700);
 }
 
-int linux_run(const char *name, const void *image, uint64_t size, int argc, const char *const argv[]) {
+int linux_run(const char *name, int argc, const char *const argv[]) {
     if (proc.active) return -EBUSY;
+    inode_t *program;
+    static char real_path[4096];
+    int found = fs_find_program(name, &program, real_path);
+    if (found) return found;
+    vfs_set_link("/proc/self/exe", real_path);
+    const uint8_t *image = program->data;
+    uint64_t size = program->size;
+
     memset(&proc, 0, sizeof proc);
-    for (size_t i = 0; i < sizeof proc.name - 1 && name[i]; i++) proc.name[i] = name[i];
-    linux_syscall_reset();
+    const char *base = strrchr(name, '/') ? strrchr(name, '/') + 1 : name;
+    for (size_t i = 0; i < sizeof proc.name - 1 && base[i]; i++) proc.name[i] = base[i];
+    fs_process_start();
     proc.mmap_next = MMAP_BASE;
     proc.pml4 = vm_create();
     proc.active = true;
@@ -379,6 +404,8 @@ int linux_run(const char *name, const void *image, uint64_t size, int argc, cons
 
     vm_activate(vm_kernel());
     vm_destroy(proc.pml4);
+    fs_process_end();
+    vfs_release(program);
     proc.active = false;
     return status;
 }

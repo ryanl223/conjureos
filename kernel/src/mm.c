@@ -13,7 +13,7 @@
 // Pages are handed out in ascending order from the usable regions of the
 // boot memory map; freed pages go on a list threaded through the pages
 // themselves and are reused first.
-static uint64_t region, next_page, free_list, total_pages;
+static uint64_t region, next_page, free_list, total_pages, used_pages;
 static uint64_t kernel_space;
 
 void *phys_to_virt(uint64_t phys) {
@@ -59,12 +59,17 @@ uint64_t pmm_alloc(void) {
         next_page += PAGE_SIZE;
     }
     memset(phys_to_virt(phys), 0, PAGE_SIZE);
+    used_pages++;
     return phys;
 }
+
+uint64_t pmm_total_kb(void) { return total_pages * (PAGE_SIZE / 1024); }
+uint64_t pmm_free_kb(void) { return (total_pages - used_pages) * (PAGE_SIZE / 1024); }
 
 void pmm_free(uint64_t phys) {
     *(uint64_t *)phys_to_virt(phys) = free_list;
     free_list = phys;
+    used_pages--;
 }
 
 // Finds the page table entry for an address, making the tables on the way
@@ -93,6 +98,17 @@ static void map_page(uint64_t virt, uint64_t phys, uint64_t flags) {
     if (!entry || (*entry & PTE_PRESENT)) return;  // already mapped, perhaps by a large page
     *entry = phys | flags;
     flush(virt);
+}
+
+// The kernel heap lives in its own stretch of address space, clear of the
+// direct map of physical memory and of the kernel image.
+#define HEAP_BASE 0xffffd00000000000ULL
+
+void *kheap_extend(uint64_t bytes) {
+    static uint64_t end = HEAP_BASE;
+    uint64_t start = end;
+    for (; end < start + bytes; end += PAGE_SIZE) map_page(end, pmm_alloc(), PTE_PRESENT | PTE_WRITE | VM_NOEXEC);
+    return (void *)start;
 }
 
 uint64_t vm_kernel(void) {

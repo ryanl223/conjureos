@@ -1,0 +1,416 @@
+#include "linux/vfs.h"
+#include "boot.h"
+#include "heap.h"
+#include "lib.h"
+#include "linux/errno.h"
+#include "mm.h"
+#include "rtc.h"
+
+#define PATH_MAX   4096
+#define MAX_LINKS  16  // symbolic links followed in one lookup before giving up
+
+struct dir_entry {
+    struct dir_entry *next;
+    inode_t *inode;
+    char name[];
+};
+
+static inode_t *root;
+static uint64_t next_ino = 2;
+
+inode_t *vfs_root(void) {
+    return root;
+}
+
+static inode_t *new_inode(uint32_t mode) {
+    inode_t *i = kzalloc(sizeof *i);
+    i->mode = mode;
+    i->ino = next_ino++;
+    i->mtime = (int64_t)rtc_now();
+    return i;
+}
+
+void vfs_hold(inode_t *inode) {
+    inode->refs++;
+}
+
+static void free_if_unused(inode_t *inode) {
+    if (inode->nlink || inode->refs) return;
+    if (!inode->borrowed) kfree(inode->data);
+    kfree(inode);
+}
+
+void vfs_release(inode_t *inode) {
+    inode->refs--;
+    free_if_unused(inode);
+}
+
+inode_t *vfs_find(inode_t *dir, const char *name) {
+    for (struct dir_entry *e = dir->entries; e; e = e->next)
+        if (strcmp(e->name, name) == 0) return e->inode;
+    return NULL;
+}
+
+static void add_entry(inode_t *dir, const char *name, inode_t *inode) {
+    size_t n = strlen(name) + 1;
+    struct dir_entry *e = kmalloc(sizeof *e + n);
+    e->next = NULL;
+    e->inode = inode;
+    memcpy(e->name, name, n);
+    struct dir_entry **tail = &dir->entries;  // at the end, so listings keep creation order
+    while (*tail) tail = &(*tail)->next;
+    *tail = e;
+    inode->nlink++;
+    if (inode_is(inode, S_IFDIR)) {
+        inode->parent = dir;
+        dir->nlink++;  // the new directory's ".."
+    }
+    dir->mtime = (int64_t)rtc_now();
+}
+
+static inode_t *remove_entry(inode_t *dir, const char *name) {
+    for (struct dir_entry **link = &dir->entries; *link; link = &(*link)->next) {
+        struct dir_entry *e = *link;
+        if (strcmp(e->name, name) != 0) continue;
+        inode_t *inode = e->inode;
+        *link = e->next;
+        kfree(e);
+        inode->nlink--;
+        if (inode_is(inode, S_IFDIR)) dir->nlink--;
+        dir->mtime = (int64_t)rtc_now();
+        return inode;
+    }
+    return NULL;
+}
+
+// The path walk behind both lookups. With want_parent it stops one component
+// early and reports the directory reached and the component left over.
+static int walk(inode_t *cwd, const char *path, bool follow_last, bool want_parent, inode_t **out, char *last_name) {
+    size_t len = strlen(path);
+    if (!len) return -ENOENT;
+    if (len >= PATH_MAX) return -ENAMETOOLONG;
+    char *buf = kmalloc(2 * PATH_MAX);
+    memcpy(buf, path, len + 1);
+    char *p = buf;
+    inode_t *cur = *p == '/' ? root : cwd;
+    int links = 0, result = 0;
+
+    for (;;) {
+        while (*p == '/') p++;
+        if (!*p) {  // nothing left: the path named cur itself
+            if (want_parent) result = -EEXIST;
+            else *out = cur;
+            break;
+        }
+        const char *start = p;
+        while (*p && *p != '/') p++;
+        size_t n = (size_t)(p - start);
+        const char *rest = p;
+        while (*rest == '/') rest++;
+        bool last = !*rest, slash_after = *p == '/';
+        char name[256];
+        if (n > 255) { result = -ENAMETOOLONG; break; }
+        memcpy(name, start, n);
+        name[n] = '\0';
+
+        if (!inode_is(cur, S_IFDIR)) { result = -ENOTDIR; break; }
+        if (want_parent && last) {
+            memcpy(last_name, name, n + 1);
+            *out = cur;
+            break;
+        }
+        if (strcmp(name, ".") == 0) continue;
+        if (strcmp(name, "..") == 0) { cur = cur->parent; continue; }
+        inode_t *child = vfs_find(cur, name);
+        if (!child) { result = -ENOENT; break; }
+        if (inode_is(child, S_IFLNK) && (!last || follow_last || slash_after)) {
+            // Carry on from the link's target with what was left of the path.
+            if (++links > MAX_LINKS) { result = -ELOOP; break; }
+            size_t rest_len = strlen(p);
+            if (child->size + rest_len >= 2 * PATH_MAX) { result = -ENAMETOOLONG; break; }
+            char *next = kmalloc(2 * PATH_MAX);
+            memcpy(next, child->data, child->size);
+            memcpy(next + child->size, p, rest_len + 1);
+            kfree(buf);
+            buf = p = next;
+            if (*p == '/') cur = root;
+            continue;
+        }
+        if ((!last || slash_after) && !inode_is(child, S_IFDIR)) { result = -ENOTDIR; break; }
+        cur = child;
+    }
+    kfree(buf);
+    return result;
+}
+
+int vfs_lookup(inode_t *cwd, const char *path, bool follow_last, inode_t **out) {
+    return walk(cwd, path, follow_last, false, out, NULL);
+}
+
+int vfs_lookup_parent(inode_t *cwd, const char *path, inode_t **dir, char *name) {
+    return walk(cwd, path, false, true, dir, name);
+}
+
+int vfs_create(inode_t *dir, const char *name, uint32_t mode, inode_t **out) {
+    if (!inode_is(dir, S_IFDIR)) return -ENOTDIR;
+    if (!strcmp(name, ".") || !strcmp(name, "..") || vfs_find(dir, name)) return -EEXIST;
+    inode_t *inode = new_inode(mode);
+    if (inode_is(inode, S_IFDIR)) inode->nlink = 1;  // its own "."
+    add_entry(dir, name, inode);
+    if (out) *out = inode;
+    return 0;
+}
+
+int vfs_symlink(inode_t *dir, const char *name, const char *target) {
+    inode_t *link;
+    int err = vfs_create(dir, name, S_IFLNK | 0777, &link);
+    if (err) return err;
+    link->size = link->capacity = strlen(target);
+    link->data = memcpy(kmalloc(link->size + 1), target, link->size + 1);
+    return 0;
+}
+
+int vfs_link(inode_t *dir, const char *name, inode_t *inode) {
+    if (inode_is(inode, S_IFDIR)) return -EPERM;
+    if (vfs_find(dir, name)) return -EEXIST;
+    add_entry(dir, name, inode);
+    return 0;
+}
+
+int vfs_unlink(inode_t *dir, const char *name, bool directory) {
+    inode_t *inode = vfs_find(dir, name);
+    if (!inode) return -ENOENT;
+    if (directory) {
+        if (!inode_is(inode, S_IFDIR)) return -ENOTDIR;
+        if (inode->entries) return -ENOTEMPTY;
+        if (inode == root) return -EBUSY;
+        inode->nlink--;  // its "."
+    } else if (inode_is(inode, S_IFDIR)) {
+        return -EISDIR;
+    }
+    remove_entry(dir, name);
+    free_if_unused(inode);
+    return 0;
+}
+
+int vfs_rename(inode_t *from_dir, const char *from, inode_t *to_dir, const char *to) {
+    inode_t *inode = vfs_find(from_dir, from);
+    if (!inode) return -ENOENT;
+    inode_t *existing = vfs_find(to_dir, to);
+    if (existing == inode) return 0;
+    // A directory cannot be moved into itself or anything below itself.
+    if (inode_is(inode, S_IFDIR))
+        for (inode_t *d = to_dir; ; d = d->parent) {
+            if (d == inode) return -EINVAL;
+            if (d == root) break;
+        }
+    if (existing) {
+        bool dir = inode_is(existing, S_IFDIR);
+        if (dir != inode_is(inode, S_IFDIR)) return dir ? -EISDIR : -ENOTDIR;
+        int err = vfs_unlink(to_dir, to, dir);
+        if (err) return err;
+    }
+    inode->nlink++;  // keep it alive while it has no name
+    remove_entry(from_dir, from);
+    add_entry(to_dir, to, inode);
+    inode->nlink--;
+    return 0;
+}
+
+// Makes sure a file's data is ours to change and has room for size bytes.
+static void reserve(inode_t *file, uint64_t size) {
+    if (!file->borrowed && size <= file->capacity) return;
+    uint64_t capacity = file->borrowed ? size : file->capacity * 2;
+    if (capacity < size) capacity = size;
+    if (capacity < 64) capacity = 64;
+    if (file->borrowed) {
+        uint8_t *copy = kmalloc(capacity);
+        memcpy(copy, file->data, file->size);
+        file->data = copy;
+        file->borrowed = false;
+    } else {
+        file->data = krealloc(file->data, capacity);
+    }
+    file->capacity = capacity;
+}
+
+int64_t vfs_read(inode_t *file, uint64_t pos, void *buf, uint64_t len) {
+    if (pos >= file->size) return 0;
+    if (len > file->size - pos) len = file->size - pos;
+    memcpy(buf, file->data + pos, len);
+    return (int64_t)len;
+}
+
+int64_t vfs_write(inode_t *file, uint64_t pos, const void *buf, uint64_t len) {
+    if (!len) return 0;
+    if (pos + len < pos) return -EINVAL;
+    reserve(file, pos + len);
+    if (pos > file->size) memset(file->data + file->size, 0, pos - file->size);  // a hole reads as zeros
+    memcpy(file->data + pos, buf, len);
+    if (pos + len > file->size) file->size = pos + len;
+    file->mtime = (int64_t)rtc_now();
+    return (int64_t)len;
+}
+
+int vfs_truncate(inode_t *file, uint64_t size) {
+    if (size > file->size) {
+        reserve(file, size);
+        memset(file->data + file->size, 0, size - file->size);
+    } else if (file->borrowed && size < file->size) {
+        reserve(file, size);
+    }
+    file->size = size;
+    file->mtime = (int64_t)rtc_now();
+    return 0;
+}
+
+bool vfs_entry(inode_t *dir, uint64_t index, const char **name, inode_t **inode) {
+    if (index == 0) { *name = "."; *inode = dir; return true; }
+    if (index == 1) { *name = ".."; *inode = dir->parent; return true; }
+    struct dir_entry *e = dir->entries;
+    for (uint64_t i = 2; e && i < index; i++) e = e->next;
+    if (!e) return false;
+    *name = e->name;
+    *inode = e->inode;
+    return true;
+}
+
+int vfs_path(inode_t *dir, char *buf, size_t size) {
+    // Built backwards from the directory up to the root.
+    char *tmp = kmalloc(PATH_MAX);
+    size_t at = PATH_MAX - 1;
+    tmp[at] = '\0';
+    int result = 0;
+    for (inode_t *d = dir; d != root; d = d->parent) {
+        const char *name = NULL;
+        for (struct dir_entry *e = d->parent->entries; e; e = e->next)
+            if (e->inode == d) name = e->name;
+        size_t n = name ? strlen(name) : 0;
+        if (!name || n + 1 > at) { result = -ENOENT; break; }
+        at -= n;
+        memcpy(tmp + at, name, n);
+        tmp[--at] = '/';
+    }
+    if (result == 0) {
+        if (at == PATH_MAX - 1) tmp[--at] = '/';
+        size_t n = PATH_MAX - at;
+        if (n > size) result = -ERANGE;
+        else { memcpy(buf, tmp + at, n); result = (int)n; }
+    }
+    kfree(tmp);
+    return result;
+}
+
+// ---- setting up ----
+
+static inode_t *make_dirs(const char *path, char *leaf) {
+    inode_t *dir = root;
+    while (*path == '/') path++;
+    for (;;) {
+        const char *slash = strchr(path, '/');
+        if (!slash) {
+            memcpy(leaf, path, strlen(path) + 1);
+            return dir;
+        }
+        char name[256];
+        size_t n = (size_t)(slash - path);
+        memcpy(name, path, n);
+        name[n] = '\0';
+        inode_t *next = vfs_find(dir, name);
+        if (!next) vfs_create(dir, name, S_IFDIR | 0755, &next);
+        dir = next;
+        path = slash + 1;
+    }
+}
+
+inode_t *vfs_add_file(const char *path, const void *data, uint64_t size, uint32_t mode, bool borrowed) {
+    char leaf[256];
+    inode_t *dir = make_dirs(path, leaf), *file;
+    if (vfs_create(dir, leaf, mode, &file) != 0) return NULL;
+    if (borrowed) {
+        file->data = (uint8_t *)data;
+        file->size = file->capacity = size;
+        file->borrowed = true;
+    } else if (size) {
+        vfs_write(file, 0, data, size);
+    }
+    return file;
+}
+
+void vfs_set_link(const char *path, const char *target) {
+    char leaf[256];
+    inode_t *dir = make_dirs(path, leaf);
+    if (vfs_find(dir, leaf)) vfs_unlink(dir, leaf, false);
+    vfs_symlink(dir, leaf, target);
+}
+
+static void add_text(const char *path, const char *text) {
+    vfs_add_file(path, text, strlen(text), S_IFREG | 0644, false);
+}
+
+static void add_device(const char *path, int dev) {
+    inode_t *node = vfs_add_file(path, NULL, 0, S_IFCHR | 0666, false);
+    if (node) node->dev = dev;
+}
+
+void vfs_init(void) {
+    root = new_inode(S_IFDIR | 0755);
+    root->nlink = 2;
+    root->parent = root;
+
+    static const char *const dirs[] = {"/bin/", "/dev/", "/etc/", "/home/", "/proc/self/", "/root/", "/tmp/", "/usr/bin/", "/var/tmp/"};
+    char leaf[256];
+    for (unsigned i = 0; i < sizeof dirs / sizeof dirs[0]; i++) make_dirs(dirs[i], leaf);
+
+    // Everything the bootloader loaded appears under its own path, and
+    // programs from /boot/bin are also in /bin, where they are looked for.
+    for (unsigned i = 0; i < boot_file_count(); i++) {
+        uint64_t size;
+        const void *data = boot_file_data(i, &size);
+        const char *path = boot_file_path(i);
+        bool program = strncmp(path, "/boot/bin/", 10) == 0;
+        inode_t *file = vfs_add_file(path, data, size, S_IFREG | (program ? 0755 : 0644), true);
+        if (file && program) vfs_link(vfs_find(root, "bin"), path + 10, file);
+    }
+
+    add_device("/dev/null", DEV_NULL);
+    add_device("/dev/zero", DEV_ZERO);
+    add_device("/dev/full", DEV_FULL);
+    add_device("/dev/random", DEV_RANDOM);
+    add_device("/dev/urandom", DEV_RANDOM);
+    add_device("/dev/tty", DEV_TTY);
+    add_device("/dev/console", DEV_TTY);
+    vfs_set_link("/dev/stdin", "/dev/tty");
+    vfs_set_link("/dev/stdout", "/dev/tty");
+    vfs_set_link("/dev/stderr", "/dev/tty");
+
+    add_text("/etc/passwd", "root:x:0:0:root:/root:/bin/sh\n");
+    add_text("/etc/group", "root:x:0:\n");
+    add_text("/etc/hostname", "conjureos\n");
+    add_text("/etc/os-release", "NAME=\"ConjureOS\"\nID=conjureos\nPRETTY_NAME=\"ConjureOS\"\n");
+    add_text("/proc/version", "Linux version 6.1.0-conjureos (ConjureOS)\n");
+    add_text("/proc/cpuinfo", "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: ConjureOS virtual processor\n\n");
+    add_text("/proc/self/maps", "");
+    add_text("/proc/mounts", "none / tmpfs rw 0 0\n");
+    char meminfo[128];
+    ksnprintf(meminfo, sizeof meminfo, "MemTotal: %lu kB\nMemFree: %lu kB\nMemAvailable: %lu kB\n", pmm_total_kb(),
+              pmm_free_kb(), pmm_free_kb());
+    add_text("/proc/meminfo", meminfo);
+
+    // busybox is many commands in one program, chosen by the name it is run
+    // under; give each its name.
+    if (vfs_find(vfs_find(root, "bin"), "busybox")) {
+        static const char *const applets[] = {
+            "sh", "ash", "ls", "cat", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "touch", "echo", "printf", "pwd",
+            "head", "tail", "wc", "sort", "uniq", "grep", "sed", "awk", "cut", "tr", "tee", "find", "xargs", "env",
+            "date", "sleep", "true", "false", "test", "expr", "seq", "basename", "dirname", "du", "df", "stat",
+            "chmod", "uname", "hostname", "id", "whoami", "clear", "more", "less", "vi", "hexdump", "od", "md5sum",
+            "sha256sum", "cal", "which", "yes", "dd", "tar", "gzip", "gunzip", "free", "uptime", "ps", "kill",
+        };
+        for (unsigned i = 0; i < sizeof applets / sizeof applets[0]; i++) {
+            char path[32];
+            ksnprintf(path, sizeof path, "/bin/%s", applets[i]);
+            vfs_set_link(path, "busybox");
+        }
+    }
+}

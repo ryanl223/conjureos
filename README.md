@@ -41,19 +41,24 @@ What works today:
   what it wrote with `/run`.
 - Linux programs: statically linked x86-64 Linux executables run unmodified
   in user mode, one at a time, with their own address space and the Linux
-  system-call interface. A static glibc test program and busybox applets
-  (`echo`, `uname`, `date`, `seq`, `expr`, `printf`, `cal`, `sh -c`) work.
+  system-call interface. A static glibc test program and busybox commands
+  (`ls`, `cat`, `cp`, `mv`, `rm`, `mkdir`, `find`, `grep`, `wc`, `stat`,
+  `df`, `md5sum`, `date`, `cal`, ...) work.
+- A filesystem in memory, with the usual `/bin`, `/dev`, `/etc`, `/proc`
+  and `/tmp`, shared by Linux programs and the Python prompt (`open()` works
+  as in Python). The files from the boot volume appear under `/boot`.
 - Two small games: **Ember** (in C) and **Rain** (in Python).
 
 Known gaps:
 
 - The kernel's own shell (Python) and drivers still run in kernel mode, and
   drivers poll instead of using interrupts.
-- Linux compatibility is at its first stage: no files, no second process
-  (`fork`), no threads, no signals, no dynamic linking and no sockets yet. A
-  Linux program that never makes a system call cannot be interrupted.
-- No sound and no storage. There is no filesystem, so Python cannot open
-  files; scripts are loaded read-only at boot.
+- Linux compatibility is at an early stage: no second process (`fork`), so
+  no pipes and no shell command lines with more than one command; no
+  threads, signals, dynamic linking or sockets yet. A Linux program that
+  never makes a system call cannot be interrupted.
+- No sound and no storage: the filesystem lives in memory, so anything
+  written to it is gone at power-off.
 - The only network card supported is the emulated one. There is no driver yet
   for the Realtek and Wi-Fi hardware on the target board, so on real hardware
   there would be no network.
@@ -104,7 +109,8 @@ At the `>>>` prompt:
 >>> conjure.run('rain')    # run one; Esc leaves the game
 >>> conjure.ember()        # the built-in game, written in C
 >>> conjure.run('claude')  # chat with Claude (needs an API key, see below)
->>> conjure.exec('hello')  # run a Linux program; returns its exit status
+>>> conjure.exec('ls', '-l', '/')   # run a Linux program; returns its exit status
+>>> open('/tmp/note', 'w').write('hi')  # files, as in Python
 ```
 
 Ctrl-C stops a running script and Ctrl-D resets the interpreter.
@@ -124,8 +130,9 @@ mkdir -p local && echo ... > local/anthropic-api-key.txt
 `build/esp` and into the disk image, so treat a USB stick made from that
 image like the key itself.
 
-In the chat, `/run` runs the most recent program Claude wrote, `/new`
-starts a fresh conversation and `/quit` leaves. If a program fails, the error
+In the chat, `/run` runs the most recent program Claude wrote, `/save NAME`
+keeps it as `/home/NAME.py`, `/new` starts a fresh conversation and `/quit`
+leaves. If a program fails, the error
 is passed along with your next message, so "fix it" is enough. The model
 (`claude-opus-5-5`) and how hard it thinks are constants at the top of
 [`claude.py`](python/scripts/claude.py).
@@ -133,25 +140,29 @@ is passed along with your next message, so "fix it" is enough. The model
 ### Linux programs
 
 `conjure.exec(name, *arguments)` runs a statically linked Linux executable
-from the boot volume, with the console as its terminal, and returns its exit
-status. Ctrl-C at its input ends it.
+with the console as its terminal, and returns its exit status. The name is a
+path, or a command to look for in `/bin`. Ctrl-C at its input ends it.
 
 ```python
 >>> conjure.exec('hello', 'ask')
->>> conjure.exec('busybox', 'cal')
->>> conjure.exec('busybox', 'sh', '-c', 'echo hi')
+>>> conjure.exec('ls', '-l', '/bin')
+>>> conjure.exec('cp', '/boot/py/rain.py', '/home/mine.py')
+>>> conjure.exec('grep', '-n', 'flip', '/home/mine.py')
 ```
 
 The programs in [`user/`](user) are built by the host's compiler as ordinary
 Linux executables and are not modified for ConjureOS. If the build machine has
-a statically linked `busybox`, that is copied onto the boot volume as well.
+a statically linked `busybox`, that is copied onto the boot volume as well,
+and its commands (`ls`, `cat`, `sh`, ...) are available by name.
 A system call that is not implemented yet is reported on the console the first
 time a program uses it.
 
 ### Writing a game in Python
 
 Put a `.py` file in `python/scripts/`, run `make run` again, and start it
-with `conjure.run('name')`. [`rain.py`](python/scripts/rain.py) is a complete
+with `conjure.run('name')`. Or write one from inside: save it with `open()`
+(or `/save` in the Claude chat) and run it by path, as in
+`conjure.run('/home/game')`; such files last until power-off. [`rain.py`](python/scripts/rain.py) is a complete
 example in about fifty lines. The `conjure` module is small:
 
 | Call | What it does |
@@ -165,8 +176,10 @@ example in about fifty lines. The `conjure` module is small:
 | `rgb(r, g, b)` | Build a colour; colours are `0xRRGGBB` integers |
 | `text_mode()` | Give the screen back to the prompt |
 | `net()` | `(address, gateway, dns)`, or `None` without a network |
-| `files()`, `read(name)` | List the files on the boot volume; read one as bytes |
+| `files()`, `read(name)` | List the files from the boot volume; read a file as bytes |
 | `columns()` | Width of the text console in characters |
+| `listdir(path)`, `mkdir(path)`, `remove(path)` | Directories and deleting; `open()` is Python's own |
+| `exec(name, *args)` | Run a Linux program; returns its exit status |
 
 For the network, [`https.py`](python/scripts/https.py) is a small HTTPS client
 (`https.request(method, host, path, headers, body)`), and `socket` and `tls`
@@ -180,7 +193,7 @@ are there for anything lower-level.
 | `kernel/src/usb/` | xHCI controller, hub and keyboard drivers |
 | `kernel/src/net/` | Network card driver |
 | `kernel/src/arch/` | Segments and the entry to and exit from user mode |
-| `kernel/src/linux/` | Linux compatibility: processes, the program loader, system calls |
+| `kernel/src/linux/` | Linux compatibility: processes, the program loader, system calls, the filesystem |
 | `kernel/src/game/` | Ember |
 | `user/` | Linux test programs |
 | `python/` | The MicroPython port: configuration, glue for the console, network and TLS, and the `conjure` module |
@@ -195,8 +208,8 @@ The main line of work is Linux compatibility, towards running Claude Code on
 ConjureOS itself:
 
 1. ~~Static Linux programs, one at a time.~~ Done.
-2. Files: a filesystem in memory, the file system calls, and the usual
-   `/dev` and `/proc` entries programs expect.
+2. ~~Files: a filesystem in memory, the file system calls, and the usual
+   `/dev` and `/proc` entries programs expect.~~ Done.
 3. Processes: a timer interrupt and a scheduler, `fork`, `exec` and `wait`,
    pipes and signals. The milestone is an interactive shell.
 4. Dynamic linking, threads, event polling and sockets. The milestones are

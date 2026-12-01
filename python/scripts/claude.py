@@ -127,6 +127,17 @@ class Chat:
             note = "(Answered by %s.)" % reply["model"]
         return text, note
 
+    def save_code(self, name):
+        if not self.code:
+            print("Claude has not written a program yet.")
+        elif not name or "/" in name:
+            print("Give it a plain name, as in: /save game")
+        else:
+            path = "/home/" + name + ".py"
+            with open(path, "w") as f:
+                f.write(self.code)
+            print("Saved as %s (in memory: gone at power-off). Run it with conjure.run('/home/%s')." % (path, name))
+
     def run_code(self):
         if not self.code:
             print("Claude has not written a program yet.")
@@ -189,7 +200,7 @@ def chat():
         print("There is no network connection.")
         return
     print("Claude (%s) on ConjureOS." % MODEL)
-    print("/run runs the last program it wrote, /new starts over, /quit leaves.")
+    print("/run runs the last program it wrote, /save NAME keeps it, /new starts over, /quit leaves.")
     session = Chat()
     while True:
         try:
@@ -206,6 +217,8 @@ def chat():
             print("Started a new conversation.")
         elif line == "/run":
             session.run_code()
+        elif line.startswith("/save"):
+            session.save_code(line[5:].strip())
         else:
             print("...")
             try:

@@ -34,6 +34,7 @@ SRC_C = \
     port.c \
     mbedtls_port.c \
     modconjure.c \
+    modfile.c \
     net.c \
     shared/libc/printf.c \
     shared/readline/readline.c \
@@ -55,7 +56,7 @@ SRC_LIBM = $(addprefix lib/libm_dbl/, \
 # A maths function must not be compiled into a call to itself.
 $(BUILD)/lib/libm_dbl/%.o: CFLAGS += -fno-builtin
 
-SRC_QSTR += port.c modconjure.c net.c shared/readline/readline.c shared/runtime/pyexec.c shared/runtime/sys_stdio_mphal.c
+SRC_QSTR += port.c modconjure.c modfile.c net.c shared/readline/readline.c shared/runtime/pyexec.c shared/runtime/sys_stdio_mphal.c
 
 OBJ = $(PY_O)
 OBJ += $(addprefix $(BUILD)/, $(SRC_C:.c=.o) $(SRC_LIBM:.c=.o))

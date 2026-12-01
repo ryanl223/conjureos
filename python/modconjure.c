@@ -136,16 +136,13 @@ static mp_obj_t conjure_scripts(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(conjure_scripts_obj, conjure_scripts);
 
-// read(name): the contents of a file on the boot volume, as bytes.
+// read(name): the contents of a file as bytes. The name is a path, or the
+// name of one of the files that came on the boot volume.
 static mp_obj_t conjure_read(mp_obj_t name_in) {
-    const char *name = mp_obj_str_get_str(name_in);
-    for (unsigned i = 0; i < boot_file_count(); i++) {
-        if (strcmp(boot_file_name(i), name) != 0) continue;
-        uint64_t size;
-        const void *data = boot_file_data(i, &size);
-        return mp_obj_new_bytes(data, size);
-    }
-    mp_raise_OSError(MP_ENOENT);
+    uint64_t size;
+    const uint8_t *data = conjure_find_file(mp_obj_str_get_str(name_in), &size);
+    if (!data) mp_raise_OSError(MP_ENOENT);
+    return mp_obj_new_bytes(data, size);
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(conjure_read_obj, conjure_read);
 
@@ -157,24 +154,19 @@ static mp_obj_t conjure_files(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(conjure_files_obj, conjure_files);
 
-// exec(name, *args): run a Linux program from the boot volume until it
-// exits, with the console as its terminal. Returns its exit status.
+// exec(name, *args): run a Linux program until it exits, with the console
+// as its terminal. The name is a path, or a command to look for in /bin.
+// Returns the exit status.
 static mp_obj_t conjure_exec(size_t n_args, const mp_obj_t *args) {
     const char *argv[32];
     int argc = n_args < 32 ? (int)n_args : 32;
     for (int i = 0; i < argc; i++) argv[i] = mp_obj_str_get_str(args[i]);
-    for (unsigned i = 0; i < boot_file_count(); i++) {
-        if (strcmp(boot_file_name(i), argv[0]) != 0) continue;
-        uint64_t size;
-        const void *image = boot_file_data(i, &size);
-        conjure_text_mode();
-        int status = linux_run(argv[0], image, size, argc, argv);
-        input_flush();
-        conjure_ctrl_c_handled();
-        if (status < 0) mp_raise_OSError(-status);
-        return MP_OBJ_NEW_SMALL_INT(status);
-    }
-    mp_raise_OSError(MP_ENOENT);
+    conjure_text_mode();
+    int status = linux_run(argv[0], argc, argv);
+    input_flush();
+    conjure_ctrl_c_handled();
+    if (status < 0) mp_raise_OSError(-status);
+    return MP_OBJ_NEW_SMALL_INT(status);
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(conjure_exec_obj, 1, 32, conjure_exec);
 
@@ -184,11 +176,12 @@ static mp_obj_t conjure_columns(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(conjure_columns_obj, conjure_columns);
 
-// run(name): run a script from the boot volume, afresh each time.
+// run(name): run a Python script, afresh each time. The name is a path
+// ("/home/game") or one of the scripts from the boot volume ("rain").
 static mp_obj_t conjure_run(mp_obj_t name_in) {
     size_t len;
     const char *name = mp_obj_str_get_data(name_in, &len);
-    char file[64];
+    char file[256];
     if (len + 4 > sizeof file) mp_raise_OSError(MP_ENOENT);
     memcpy(file, name, len);
     file[len] = '\0';
@@ -215,6 +208,9 @@ static mp_obj_t conjure_ember(void) {
 static MP_DEFINE_CONST_FUN_OBJ_0(conjure_ember_obj, conjure_ember);
 
 MP_DECLARE_CONST_FUN_OBJ_0(conjure_net_obj);  // net.c
+MP_DECLARE_CONST_FUN_OBJ_VAR_BETWEEN(conjure_listdir_obj);  // modfile.c
+MP_DECLARE_CONST_FUN_OBJ_1(conjure_remove_obj);
+MP_DECLARE_CONST_FUN_OBJ_1(conjure_mkdir_obj);
 
 static const mp_rom_map_elem_t conjure_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_conjure)},
@@ -234,6 +230,9 @@ static const mp_rom_map_elem_t conjure_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_files), MP_ROM_PTR(&conjure_files_obj)},
     {MP_ROM_QSTR(MP_QSTR_columns), MP_ROM_PTR(&conjure_columns_obj)},
     {MP_ROM_QSTR(MP_QSTR_exec), MP_ROM_PTR(&conjure_exec_obj)},
+    {MP_ROM_QSTR(MP_QSTR_listdir), MP_ROM_PTR(&conjure_listdir_obj)},
+    {MP_ROM_QSTR(MP_QSTR_remove), MP_ROM_PTR(&conjure_remove_obj)},
+    {MP_ROM_QSTR(MP_QSTR_mkdir), MP_ROM_PTR(&conjure_mkdir_obj)},
     {MP_ROM_QSTR(MP_QSTR_ember), MP_ROM_PTR(&conjure_ember_obj)},
     {MP_ROM_QSTR(MP_QSTR_net), MP_ROM_PTR(&conjure_net_obj)},
     {MP_ROM_QSTR(MP_QSTR_KEY_UP), MP_ROM_INT(KEY_UP)},
