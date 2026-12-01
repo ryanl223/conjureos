@@ -19,6 +19,12 @@ void serial_init(void) {
     outb(COM1 + 4, 0x0f);  // normal operation
 }
 
+// The next byte that has arrived, or -1.
+int serial_getc(void) {
+    if (!present || !(inb(COM1 + 5) & 0x01)) return -1;
+    return inb(COM1);
+}
+
 void serial_putc(char c) {
     if (!present) return;
     if (c == '\n') serial_putc('\r');

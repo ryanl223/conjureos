@@ -5,6 +5,7 @@
 #include "lib.h"
 #include "time.h"
 #include "poll.h"
+#include "serial.h"
 
 #define REPEAT_DELAY_US 400000
 #define REPEAT_EVERY_US 33000
@@ -124,7 +125,7 @@ int console_trygetc(void) {
             repeat_at = time_us() + REPEAT_EVERY_US;
             continue;
         }
-        return -1;
+        return serial_getc();  // typing at the serial port counts too
     }
 }
 

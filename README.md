@@ -137,6 +137,12 @@ file, taking only the room that has been written to; delete it to start
 afresh. Changes reach it within a second, or at once when a program asks
 (`sync`, `fsync`).
 
+The terminal `make run` was started from is a second console, over the
+virtual machine's serial port: it shows what the screen shows, and what is
+typed or pasted there reaches ConjureOS as typing. That is the way to copy
+a link out of the machine or paste text into it. (Ctrl-C in that terminal
+stops QEMU.)
+
 To put the keyboard behind a hub:
 
 ```
@@ -261,7 +267,10 @@ make run ROOT_MAPS="$(readlink -f "$(command -v claude)")=/usr/bin/claude" QEMU_
 ```
 
 Only the program is copied; settings and sign-in from the build machine
-are not. What Claude Code saves under `/root` stays on the data disk.
+are not. What Claude Code saves under `/root` stays on the data disk. Its
+sign-in shows a link to open in a browser and asks for a code in return;
+the terminal `make run` was started from is where to copy the one and
+paste the other.
 
 The image is loaded into memory whole at boot, so it counts against the
 machine's memory.
