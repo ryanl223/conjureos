@@ -64,6 +64,12 @@ static void vformat(put_fn put, void *ctx, const char *fmt, va_list ap) {
         int width = 0, longs = 0;
         if (*fmt == '0') { pad = '0'; fmt++; }
         while (*fmt >= '0' && *fmt <= '9') width = width * 10 + (*fmt++ - '0');
+        int most = -1;  // "%.8s" and "%.*s": no more than so many characters of a string
+        if (*fmt == '.') {
+            fmt++;
+            if (*fmt == '*') { most = va_arg(ap, int); fmt++; }
+            else for (most = 0; *fmt >= '0' && *fmt <= '9'; fmt++) most = most * 10 + (*fmt - '0');
+        }
         while (*fmt == 'l' || *fmt == 'z') { longs++; fmt++; }
         switch (*fmt) {
         case 'd': case 'i': {
@@ -76,7 +82,7 @@ static void vformat(put_fn put, void *ctx, const char *fmt, va_list ap) {
         case 'x': print_num(put, ctx, longs ? va_arg(ap, uint64_t) : va_arg(ap, unsigned), 16, false, width, pad); break;
         case 'X': print_num(put, ctx, longs ? va_arg(ap, uint64_t) : va_arg(ap, unsigned), 16, true, width, pad); break;
         case 'p': put('0', ctx); put('x', ctx); print_num(put, ctx, (uintptr_t)va_arg(ap, void *), 16, false, 16, '0'); break;
-        case 's': { const char *s = va_arg(ap, const char *); while (*s) put(*s++, ctx); break; }
+        case 's': { const char *s = va_arg(ap, const char *); while (*s && most-- != 0) put(*s++, ctx); break; }
         case 'c': put((char)va_arg(ap, int), ctx); break;
         case '%': put('%', ctx); break;
         case '\0': return;

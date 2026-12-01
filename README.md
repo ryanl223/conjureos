@@ -42,8 +42,12 @@ What works today:
   along the bottom names them, marks any that has written something since
   it was last looked at, and shows the network, how much of the data disk
   is used, and the time.
+- Each console keeps the last thousand lines that scrolled off its top;
+  Shift+PageUp and Shift+PageDown look back through them.
 - A start screen on the first console: an ordinary Python program
   ([`apps/home.py`](apps/home.py)) that can be replaced with one of your own.
+  Its Settings page changes the size of the text, the time zone and which
+  console shows at start-up, and keeps the choices on the data disk.
 - USB: its own xHCI host controller driver, hub support and a keyboard
   driver. There is no PS/2 code at all; the target machine has no PS/2 port.
 - Graphics: a 640x400 canvas scaled up to whatever framebuffer the firmware
@@ -119,11 +123,9 @@ Known gaps:
   behind are ended too. There is one processor core in use, shared in turn
   by the Linux programs and the built-in Python, so a busy program on one
   console slows a game on another.
-- The consoles keep no history: what scrolls off the top is gone. There
-  are four, each with a fixed purpose. The time zone is fixed when the
-  image is built (the build machine's, or `make run TIME_ZONE=Europe/Lisbon`),
-  and there is no settings screen yet to change that or the size of the
-  text.
+- There are four consoles, each with a fixed purpose. Text is not wrapped
+  afresh when its size changes: lines keep the breaks they had. The
+  keyboard layout is US English and cannot be changed yet.
 - No sound. Storage works only on the virtual machine's disk: there is no
   NVMe or USB storage driver yet, so on real hardware nothing would be
   saved. Only `/root` and `/home` are kept, and everything in them is also
@@ -194,6 +196,7 @@ what is listed there, and these keys work everywhere:
 | Alt+F2 | Claude Code (if it was built in, see below) |
 | Alt+F3 | A Linux shell: bash, with git and the usual tools |
 | Alt+F4 | The Python prompt built into the kernel, where the kernel's own messages also appear |
+| Shift+PageUp, Shift+PageDown | Look back through what has scrolled off the console, and forward again; typing returns to the present |
 
 A console's program is started the first time the console is shown, keeps
 running while another is on the screen, and is started afresh the next time
@@ -204,10 +207,30 @@ The start screen is [`apps/home.py`](apps/home.py), run by CPython. Copy it
 to `/root/.config/conjure/home.py` and that copy is run instead, so it can
 be changed from inside (by you or by Claude Code) and the change is kept. A
 copy that fails as soon as it starts is set aside for the built-in one. Two
-files are all that connect it to the kernel: `/proc/conjure` says what
-there is to know (consoles, network address, storage, memory), and lines
-written to `/dev/conjure` ask for things: `switch 3` shows a console, and
-`python conjure.ember()` types a line at the Python prompt and shows that.
+files connect it to the kernel. `/proc/conjure` says what there is to know
+(consoles, network, storage, memory, the sizes text can be, the time zone),
+and lines written to `/dev/conjure` ask for things:
+
+| Request | What it does |
+|---|---|
+| `switch 3` | Show a console, 1 to 4 |
+| `python conjure.ember()` | Type a line at the Python prompt, and show that console |
+| `text-size 12x24` | Draw text with characters that size in pixels (one of the sizes `/proc/conjure` lists), or `text-size auto` for about 160 columns |
+| `time-zone Europe/Lisbon` | Set the time zone programs see |
+| `utc-offset 60` | Minutes the clock in the status line is ahead of UTC; the start screen keeps this in step with the time zone |
+
+They work from the shell too: `echo text-size 10x20 > /dev/conjure`.
+Requests in `/root/.config/conjure/settings`, one to a line, are carried
+out each time the machine starts. That file is all the Settings page
+writes. Settings is the last entry on the start screen (or press `s`
+there): Display has the text sizes this screen can show, Clock a list of
+time zones to search by typing, Start-up the console to begin on, and
+Network, Storage and About say how things stand.
+
+![The Settings page](docs/settings.png)
+
+The time zone starts out as the build machine's;
+`make run TIME_ZONE=Europe/Lisbon` builds an image with another.
 
 At the `>>>` prompt on the fourth console:
 
@@ -397,9 +420,9 @@ ConjureOS itself:
    machine's disk.
 6. Claude Code. It signs in and holds a conversation; next is getting all
    of its tools working, starting with the shell.
-7. The interface: ~~consoles side by side, a status line and a start
-   screen~~ (done), then a settings screen (time zone, text size, what
-   starts at boot) and scrolling back through a console's history.
+7. ~~The interface: consoles side by side, a status line, a start screen
+   with settings, and scrolling back through what a console has shown.~~
+   Done.
 
 Alongside it:
 

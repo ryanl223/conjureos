@@ -30,6 +30,24 @@ int fbcon_selected(void);
 bool fbcon_unseen(int console);  // has it been written to since it was last on the screen?
 void fbcon_mark_seen(int console);
 
+// Each terminal keeps the last thousand lines that scrolled off its top.
+// This moves the one on the screen back through them by so many lines
+// (forward again if negative), and says how far back it is: 0 when showing
+// the present. Full-screen programs on the alternate screen have no past.
+void fbcon_look_back(int lines);
+unsigned fbcon_looking_back(void);
+
+// The sizes text can be drawn in, smallest first, as the width and height
+// of a character in pixels; false past the last. Setting one (by index, or
+// -1 for whichever suits the screen) changes the number of columns and
+// rows of every terminal at once: whoever cares must be told.
+bool fbcon_text_size(unsigned index, unsigned *width, unsigned *height);
+bool fbcon_set_text_size(int index);
+int fbcon_text_size_chosen(void);                           // the index asked for, or -1
+void fbcon_text_size_now(unsigned *width, unsigned *height);  // what is in use
+
+unsigned fbcon_pixels_wide(void);  // the whole screen; 0 if there is none
+unsigned fbcon_pixels_high(void);
 unsigned fbcon_columns(void);  // characters per line; 80 if there is no screen
 unsigned fbcon_rows(void);     // lines of a terminal; 25 if there is none
 unsigned fbcon_width(void);    // the text area in pixels

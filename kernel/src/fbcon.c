@@ -10,6 +10,7 @@
 #define COLUMNS_WANTED 160  // what the choice of text size aims for
 #define STATUS_BG 0x1c1f26
 #define MAX_PARAMS 24
+#define HISTORY 1000        // lines kept, for each terminal, of what has scrolled off its top
 
 #define DEFAULT_FG 0xd0d0d0
 #define DEFAULT_BG 0x101218
@@ -59,11 +60,17 @@ typedef struct {
     uint32_t utf_char;
     int utf_more;
     bool unseen;                // something was written while it was not on the screen
+    // Lines that have scrolled off the top of the main screen, in a ring:
+    // history_next is where the next goes. "view" is how many of them are
+    // on the screen just now, above what is left in sight of the terminal
+    // itself; 0 unless someone is looking back.
+    uint32_t history_next, history_count, view;
 } term_t;
 
 static term_t terms[FBCON_CONSOLES];
 static term_t *t = &terms[FBCON_LOG];  // the one being written to
 static int on_screen = FBCON_LOG;      // the one that is drawn
+static cell_t history[FBCON_CONSOLES][HISTORY][MAX_COLS];
 
 // "shown" is what has actually been drawn, so that only cells that differ
 // are drawn again. Its last row in use is the status line, which belongs to
@@ -85,8 +92,10 @@ bool fbcon_application_keys(void) {
 
 // ---- drawing ----
 
-static void mark(uint32_t row, uint32_t from, uint32_t to) {
-    if (row >= rows || t != &terms[on_screen]) return;
+// A row of the screen, and a row of the terminal being written to: these
+// differ while that terminal is being looked back through.
+static void mark_screen(uint32_t row, uint32_t from, uint32_t to) {
+    if (row >= rows) return;
     if (to > cols) to = cols;
     if (dirty_from[row] >= dirty_to[row]) {
         dirty_from[row] = (uint16_t)from;
@@ -95,6 +104,14 @@ static void mark(uint32_t row, uint32_t from, uint32_t to) {
         if (from < dirty_from[row]) dirty_from[row] = (uint16_t)from;
         if (to > dirty_to[row]) dirty_to[row] = (uint16_t)to;
     }
+}
+
+static void mark(uint32_t row, uint32_t from, uint32_t to) {
+    if (t == &terms[on_screen]) mark_screen(row + t->view, from, to);
+}
+
+static void mark_everything(void) {
+    for (uint32_t r = 0; r < rows; r++) mark_screen(r, 0, cols);
 }
 
 static void mark_rows(uint32_t from, uint32_t to) {
@@ -279,17 +296,21 @@ static void draw_status(void) {
 static void flush(void) {
     draw_status();
     if (!fb || !visible || t != &terms[on_screen]) return;
-    uint32_t cursor_col = t->cur_col < cols ? t->cur_col : cols - 1;
-    mark(shown_cursor_row, shown_cursor_col ? shown_cursor_col - 1 : 0, shown_cursor_col + 2);
-    mark(t->cur_row, cursor_col ? cursor_col - 1 : 0, cursor_col + 2);
-    shown_cursor_row = t->cur_row, shown_cursor_col = cursor_col;
+    // While looking back, the terminal's own lines are further down the
+    // screen, the cursor with them, and the last of them out of sight.
+    uint32_t cursor_col = t->cur_col < cols ? t->cur_col : cols - 1, cursor_row = t->cur_row + t->view;
+    mark_screen(shown_cursor_row, shown_cursor_col ? shown_cursor_col - 1 : 0, shown_cursor_col + 2);
+    mark_screen(cursor_row, cursor_col ? cursor_col - 1 : 0, cursor_col + 2);
+    shown_cursor_row = cursor_row, shown_cursor_col = cursor_col;
     for (uint32_t r = 0; r < rows; r++) {
+        const cell_t *line = r < t->view ? history[t - terms][(t->history_next + HISTORY - t->view + r) % HISTORY] : t->cells[r - t->view];
         for (uint32_t c = dirty_from[r]; c < dirty_to[r]; c++) {
             // The right half of a wide character is drawn with its left half.
-            uint32_t at = (t->cells[r][c].attr & WIDE_REST) && c > 0 ? c - 1 : c;
-            cell_t want = t->cells[r][at];
+            uint32_t at = (line[c].attr & WIDE_REST) && c > 0 ? c - 1 : c;
+            cell_t want = line[at];
+            if (!want.ch) want = (cell_t){' ', DEFAULT_FG, DEFAULT_BG, 0};
             bool pair = (want.attr & WIDE) && at + 1 < cols;
-            if (!t->cursor_hidden && r == t->cur_row && (cursor_col == at || (pair && cursor_col == at + 1))) want.attr |= CURSOR;
+            if (!t->cursor_hidden && r == cursor_row && (cursor_col == at || (pair && cursor_col == at + 1))) want.attr |= CURSOR;
             if (same(want, shown[r][at])) continue;
             draw(r, at, want);
             shown[r][at] = want;
@@ -313,7 +334,7 @@ static void repaint(void) {
     term_t *writing = t;
     t = &terms[on_screen];
     status_dirty = true;
-    mark_rows(0, rows - 1);
+    mark_everything();
     flush();
     t = writing;
 }
@@ -343,6 +364,19 @@ static void scroll(uint32_t top, uint32_t bottom, uint32_t n, bool up) {
     uint32_t height = bottom - top + 1;
     if (n > height) n = height;
     size_t row_size = sizeof t->cells[0];
+    if (up && top == 0 && bottom == rows - 1 && t->cells == t->main_screen) {
+        // Off the top of the whole screen: these lines are kept.
+        for (uint32_t i = 0; i < n; i++) {
+            memcpy(history[t - terms][t->history_next], t->cells[i], row_size);
+            t->history_next = (t->history_next + 1) % HISTORY;
+            if (t->history_count < HISTORY) t->history_count++;
+        }
+        // Someone looking back goes on seeing the same lines.
+        if (t->view) {
+            t->view = t->view + n < t->history_count ? t->view + n : t->history_count;
+            if (t == &terms[on_screen]) mark_everything();
+        }
+    }
     if (up) memmove(t->cells[top], t->cells[top + n], (height - n) * row_size);
     else memmove(t->cells[top + n], t->cells[top], (height - n) * row_size);
     for (uint32_t i = 0; i < n; i++) {
@@ -350,6 +384,13 @@ static void scroll(uint32_t top, uint32_t bottom, uint32_t n, bool up) {
         for (uint32_t c = 0; c < cols; c++) t->cells[r][c] = blank();
     }
     mark_rows(top, bottom);
+}
+
+static void forget_history(void) {
+    t->history_count = 0;
+    if (!t->view) return;
+    t->view = 0;
+    if (t == &terms[on_screen]) mark_everything();
 }
 
 static void line_feed(void) {
@@ -503,6 +544,10 @@ static void restore_cursor(void) {
 
 static void use_alternate(bool on) {
     if ((t->cells == t->alt_screen) == on) return;
+    if (t->view) {
+        t->view = 0;
+        if (t == &terms[on_screen]) mark_everything();
+    }
     if (on) {
         t->saved_main.col = t->cur_col, t->saved_main.row = t->cur_row, t->saved_main.fg = t->pen_fg, t->saved_main.bg = t->pen_bg, t->saved_main.attr = t->pen_attr;
         t->cells = t->alt_screen;
@@ -590,6 +635,7 @@ static void control_sequence(char final) {
             erase(t->cur_row, 0, t->cur_col + 1);
         } else {
             for (uint32_t r = 0; r < rows; r++) erase(r, 0, cols);
+            if (p0 == 3) forget_history();
         }
         break;
     case 'K':  // erase in line, the same three ways
@@ -725,6 +771,7 @@ static void put(uint8_t byte) {
             fbcon_reset_modes((int)(t - terms));
             for (uint32_t r = 0; r < rows; r++) erase(r, 0, cols);
             t->cur_col = t->cur_row = 0;
+            forget_history();
             break;
         }
         return;
@@ -762,22 +809,57 @@ static void put(uint8_t byte) {
 
 // ---- the interface ----
 
-void fbcon_init(struct limine_framebuffer *f) {
-    if (!f || f->memory_model != LIMINE_FRAMEBUFFER_RGB || f->bpp != 32) return;
-    fb = f;
-    // The text size: whichever of the font's sizes, drawn at whichever
-    // whole multiple, comes closest to the number of columns wanted. A
-    // screen 1280 wide gets 8 by 16, one 2560 wide gets 16 by 32.
-    uint32_t best = ~0u;
+// The sizes text can be: each size the font comes in, drawn at each whole
+// multiple, that leaves room for 80 columns and 24 lines, smallest first.
+static struct { uint8_t w, h, scale; } sizes[16];
+static unsigned nsizes;
+static int size_chosen = -1;  // which of them was asked for; -1 for whichever suits the screen
+
+static uint32_t columns_at(uint32_t cell_w) {
+    return (fb->width - 2 * cell_w) / cell_w;
+}
+
+static void find_sizes(void) {
     unsigned w, h;
     for (unsigned i = 0; font_size(i, &w, &h); i++)
         for (uint32_t s = 1; s <= MAX_SCALE; s++) {
-            uint32_t n = fb->width / (w * s), off = n > COLUMNS_WANTED ? n - COLUMNS_WANTED : COLUMNS_WANTED - n;
-            if (w > MAX_FONT_W || h > MAX_FONT_H || off >= best) continue;
-            best = off;
-            font_w = w, font_h = h, scale = s;
+            uint32_t cell_w = w * s, cell_h = h * s;
+            if (w > MAX_FONT_W || h > MAX_FONT_H || 2 * cell_w >= fb->width) continue;
+            if (columns_at(cell_w) < 80 || (fb->height - 2 * cell_w) / cell_h < 25) continue;
+            // In order of width. Two ways to the same width: the one that
+            // magnifies less is the sharper.
+            unsigned at = 0;
+            while (at < nsizes && (uint32_t)sizes[at].w * sizes[at].scale < cell_w) at++;
+            if (at < nsizes && (uint32_t)sizes[at].w * sizes[at].scale == cell_w) {
+                if (s < sizes[at].scale) sizes[at].w = (uint8_t)w, sizes[at].h = (uint8_t)h, sizes[at].scale = (uint8_t)s;
+                continue;
+            }
+            if (nsizes == sizeof sizes / sizeof sizes[0]) continue;
+            for (unsigned k = nsizes++; k > at; k--) sizes[k] = sizes[k - 1];
+            sizes[at].w = (uint8_t)w, sizes[at].h = (uint8_t)h, sizes[at].scale = (uint8_t)s;
         }
-    if (best == ~0u || !font_use(font_w, font_h)) {
+}
+
+// Which size suits the screen: the one that comes closest to the number of
+// columns wanted. A screen 1280 wide gets 8 by 16, one 2560 wide 16 by 32.
+static int size_for_screen(void) {
+    int best = -1;
+    uint32_t best_off = ~0u;
+    for (unsigned i = 0; i < nsizes; i++) {
+        uint32_t n = columns_at((uint32_t)sizes[i].w * sizes[i].scale), off = n > COLUMNS_WANTED ? n - COLUMNS_WANTED : COLUMNS_WANTED - n;
+        if (off < best_off) best_off = off, best = (int)i;
+    }
+    return best;
+}
+
+// Sets the text size (an index into sizes, or -1) and works out from it how
+// many columns and rows there are and where they sit.
+static void lay_out(int size) {
+    size_chosen = size >= 0 && (unsigned)size < nsizes ? size : -1;
+    int use = size_chosen >= 0 ? size_chosen : size_for_screen();
+    if (use >= 0 && font_use(sizes[use].w, sizes[use].h)) {
+        font_w = sizes[use].w, font_h = sizes[use].h, scale = sizes[use].scale;
+    } else {
         // No font file: the built-in font, made bigger on a large screen.
         font_w = FONT_W, font_h = FONT_H;
         scale = fb->width / 800;
@@ -793,6 +875,13 @@ void fbcon_init(struct limine_framebuffer *f) {
     if (rows > MAX_ROWS - 1) rows = MAX_ROWS - 1;
     origin_x = (uint32_t)(fb->width - cols * cell_w) / 2;
     origin_y = (uint32_t)(fb->height - (rows + 1) * cell_h) / 2;
+}
+
+void fbcon_init(struct limine_framebuffer *f) {
+    if (!f || f->memory_model != LIMINE_FRAMEBUFFER_RGB || f->bpp != 32) return;
+    fb = f;
+    find_sizes();
+    lay_out(-1);
     for (int i = 0; i < FBCON_CONSOLES; i++) {
         term_t *term = &terms[i];
         for (uint32_t r = 0; r < MAX_ROWS; r++)
@@ -806,6 +895,84 @@ void fbcon_init(struct limine_framebuffer *f) {
     repaint();
 }
 
+bool fbcon_text_size(unsigned index, unsigned *width, unsigned *height) {
+    if (!fb || index >= nsizes) return false;
+    *width = (unsigned)sizes[index].w * sizes[index].scale, *height = (unsigned)sizes[index].h * sizes[index].scale;
+    return true;
+}
+
+int fbcon_text_size_chosen(void) {
+    return size_chosen;
+}
+
+void fbcon_text_size_now(unsigned *width, unsigned *height) {
+    *width = font_w * scale, *height = font_h * scale;
+}
+
+// A terminal after the number of columns and rows has changed. Its text
+// stays where it is, from the top left. If that would leave the cursor's
+// line below the bottom, the text moves up far enough, the top of it going
+// where lines that scroll off go. A program drawing the whole screen is
+// about to be told, and will draw it again.
+static void fit(term_t *term, uint32_t old_cols, uint32_t old_rows) {
+    const cell_t empty = {' ', DEFAULT_FG, DEFAULT_BG, 0};
+    bool alternate = term->cells == term->alt_screen;
+    uint32_t *main_row = alternate ? &term->saved_main.row : &term->cur_row;
+    if (*main_row >= rows) {
+        uint32_t n = *main_row - (rows - 1);
+        for (uint32_t i = 0; i < n; i++) {
+            memcpy(history[term - terms][term->history_next], term->main_screen[i], sizeof term->main_screen[0]);
+            term->history_next = (term->history_next + 1) % HISTORY;
+            if (term->history_count < HISTORY) term->history_count++;
+        }
+        memmove(term->main_screen[0], term->main_screen[n], (old_rows - n) * sizeof term->main_screen[0]);
+        for (uint32_t r = old_rows - n; r < old_rows; r++)
+            for (uint32_t c = 0; c < MAX_COLS; c++) term->main_screen[r][c] = empty;
+        *main_row -= n;
+    }
+    // Whatever lies outside what was in use is left over from longer ago.
+    for (uint32_t r = 0; r < MAX_ROWS; r++)
+        for (uint32_t c = r < old_rows ? old_cols : 0; c < MAX_COLS; c++) term->main_screen[r][c] = term->alt_screen[r][c] = empty;
+    if (term->cur_row >= rows) term->cur_row = rows - 1;
+    if (term->cur_col > cols) term->cur_col = cols;
+    if (term->saved.row >= rows) term->saved.row = rows - 1;
+    if (term->saved_main.row >= rows) term->saved_main.row = rows - 1;
+    term->region_top = 0, term->region_bottom = rows - 1;
+    term->view = 0;
+}
+
+bool fbcon_set_text_size(int size) {
+    if (!fb || size >= (int)nsizes) return false;
+    uint32_t old_cols = cols, old_rows = rows;
+    lay_out(size);
+    for (int i = 0; i < FBCON_CONSOLES; i++) fit(&terms[i], old_cols, old_rows);
+    if (visible) repaint();
+    return true;
+}
+
+// ---- looking back ----
+
+void fbcon_look_back(int lines) {
+    term_t *term = &terms[on_screen];
+    if (!fb || term->cells == term->alt_screen) return;
+    int64_t view = (int64_t)term->view + lines;
+    if (view > term->history_count) view = term->history_count;
+    if (view < 0) view = 0;
+    if ((uint32_t)view == term->view) return;
+    term->view = (uint32_t)view;
+    term_t *writing = t;
+    t = term;
+    mark_everything();
+    flush();
+    t = writing;
+}
+
+unsigned fbcon_looking_back(void) {
+    return terms[on_screen].view;
+}
+
+unsigned fbcon_pixels_wide(void) { return fb ? (unsigned)fb->width : 0; }
+unsigned fbcon_pixels_high(void) { return fb ? (unsigned)fb->height : 0; }
 unsigned fbcon_columns(void) { return fb ? cols : 80; }
 unsigned fbcon_rows(void) { return fb ? rows : 25; }
 unsigned fbcon_width(void) { return fb ? cols * font_w * scale : 640; }

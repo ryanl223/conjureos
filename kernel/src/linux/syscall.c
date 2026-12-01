@@ -120,7 +120,11 @@ static int64_t sys_select(uint64_t count, uint64_t sets[3], int64_t timeout_us) 
                 ready++;
             }
         }
-    if (!ready && timeout_us != 0) return process_wait_retry(timeout_us);
+    if (!ready && timeout_us != 0) {
+        int64_t waited = process_wait_retry(timeout_us);
+        if (waited != 0) return waited;
+        // Time is up with nothing ready, which the sets must say too.
+    }
     current->timeout_at = 0;
     for (int s = 0; s < 3; s++)
         if (sets[s]) {

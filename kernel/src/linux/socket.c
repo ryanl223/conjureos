@@ -4,6 +4,7 @@
 #include "linux/fs.h"
 #include "linux/process.h"
 #include "net/ksock.h"
+#include "net/nic.h"
 
 // The Linux socket calls. Two kinds of socket exist:
 //
@@ -492,6 +493,14 @@ int64_t socket_getopt(uint64_t fd, int level, int option, uint64_t value, uint64
 
 uint32_t socket_address(void) {
     return NET(ksock_address());
+}
+
+uint32_t socket_gateway(void) {
+    return NET(ksock_gateway());
+}
+
+const uint8_t *socket_hardware_address(void) {
+    return ksock_available() ? nic_mac() : NULL;
 }
 
 uint32_t socket_dns_server(void) {

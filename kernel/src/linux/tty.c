@@ -153,7 +153,10 @@ static void input(int console, int c) {
 // screen the keys are the game's, and are left for it.
 void tty_poll(void) {
     if (!fbcon_shown()) return;
-    for (int c; (c = console_trygetc()) >= 0;) input(fbcon_selected(), c);
+    for (int c; (c = console_trygetc()) >= 0;) {
+        fbcon_look_back(-1000000);  // typing returns to the present
+        input(fbcon_selected(), c);
+    }
 }
 
 // Forgets what has been typed and not yet read.
@@ -161,6 +164,13 @@ void tty_flush(int console) {
     struct tty *tty = &ttys[console];
     tty->q_head = tty->q_len = tty->lines = tty->edit_len = 0;
     tty->escape = 0;
+}
+
+// The number of columns and rows has changed: the programs in front on
+// each terminal are told, as full-screen ones need to draw again.
+void tty_resized(void) {
+    for (int i = 0; i < CONSOLES; i++)
+        if (ttys[i].foreground) signal_send_group(ttys[i].foreground, 28);  // SIGWINCH
 }
 
 // Does a Linux program have this terminal?

@@ -7,7 +7,7 @@ and so on. It is how dynamically linked Linux programs and the shared
 libraries they need get onto the system.
 
     mkroot.py OUT [--program PATH]... [--tree DIR]... [--file PATH]...
-                  [--map SRC=DST]... [--exclude GLOB]...
+                  [--map SRC=DST]... [--exclude GLOB]... [--text DST=TEXT]...
 
   --program  an executable, plus every shared library it needs (found with ldd)
   --tree     a directory and everything under it; libraries needed by any
@@ -15,6 +15,7 @@ libraries they need get onto the system.
   --file     a single file; skipped if it does not exist
   --map      a file from SRC, placed at DST in the image (with its libraries)
   --exclude  skip anything under --tree whose path matches (fnmatch)
+  --text     add a small file holding the text given, and a newline
 
 Symbolic links are kept as links, including those in the directories leading
 to a file, so the layout matches the build machine's.
@@ -72,6 +73,11 @@ class Image:
         self.entries[dst] = (stat.S_IFREG | (st.st_mode & 0o777), src, st.st_size, int(st.st_mtime))
         if deps:
             self.add_libraries(src)
+
+    def add_text(self, dst, text):
+        """Adds a file with the given text as its contents."""
+        self.add_dirs(dst)
+        self.entries[dst] = (stat.S_IFREG | 0o644, text.encode(), len(text.encode()), 0)
 
     def add_link(self, src, dst=None):
         dst = dst or src
@@ -156,6 +162,7 @@ def main():
     parser.add_argument("--file", action="append", default=[])
     parser.add_argument("--map", action="append", default=[])
     parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument("--text", action="append", default=[])
     args = parser.parse_args()
 
     image = Image(args.exclude)
@@ -174,6 +181,11 @@ def main():
         if not dst.startswith("/") or not os.path.isfile(src):
             sys.exit("mkroot: --map wants SOURCE=/path/in/image with a file as the source, not: " + pair)
         image.add(src, dst)
+    for pair in args.text:
+        dst, _, text = pair.partition("=")
+        if not dst.startswith("/"):
+            sys.exit("mkroot: --text wants /path/in/image=CONTENT, not: " + pair)
+        image.add_text(dst, text + "\n")
     count, size = image.write(args.out)
     print("mkroot: %s: %d entries, %.1f MiB" % (args.out, count, size / 2**20))
 

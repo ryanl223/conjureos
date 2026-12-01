@@ -146,9 +146,10 @@ HOST_GIT      := $(if $(CLAUDE_CODE),$(wildcard /usr/bin/git))
 GIT_TREES     := $(if $(HOST_GIT),$(wildcard /usr/lib/git-core /usr/share/git-core))
 ROOT_TREES    ?=
 ROOT_MAPS     ?=
-# The time zone that programs and the clock in the status line go by: the
-# build machine's, unless one is named, as in TIME_ZONE=Europe/Lisbon or
-# TIME_ZONE=UTC.
+# The time zone that programs and the clock in the status line go by until
+# another is chosen in Settings: the build machine's, unless one is named,
+# as in TIME_ZONE=Europe/Lisbon or TIME_ZONE=UTC. The zones to choose from
+# are the build machine's too.
 TIME_ZONE     ?=
 ZONE_FILE     := $(realpath $(if $(TIME_ZONE),/usr/share/zoneinfo/$(TIME_ZONE),/etc/localtime))
 ifeq ($(TIME_ZONE)$(ZONE_FILE),$(TIME_ZONE))
@@ -156,13 +157,16 @@ ifneq ($(TIME_ZONE),)
 $(error TIME_ZONE=$(TIME_ZONE): there is no /usr/share/zoneinfo/$(TIME_ZONE) on this machine)
 endif
 endif
+ZONE_NAME     := $(or $(TIME_ZONE),$(patsubst /usr/share/zoneinfo/%,%,$(filter /usr/share/zoneinfo/%,$(ZONE_FILE))))
+ZONE_TREE     := $(wildcard /usr/share/zoneinfo)
 ROOT_ARGS     := $(foreach p,$(DYN_PROGS),--map $(BUILD)/user/$(p)=/usr/bin/$(p)) $(foreach m,$(ROOT_MAPS) $(CLAUDE_MAP),--map $(m)) \
     $(foreach p,$(HOST_BASH) $(HOST_PYTHON) $(HOST_GIT) $(ROOT_PROGRAMS),--program $(p)) \
     $(if $(PYTHON_STDLIB),--tree $(PYTHON_STDLIB)) $(foreach t,$(GIT_TREES) $(ROOT_TREES),--tree $(t)) \
     $(foreach t,test idlelib tkinter turtledemo ensurepip pydoc_data,--exclude '$(PYTHON_STDLIB)/$(t)') \
     --exclude '*/config-3*' --exclude '*/_tkinter*' \
     $(foreach t,v/vt100 l/linux x/xterm x/xterm-256color,--file /usr/share/terminfo/$(t) --file /lib/terminfo/$(t)) \
-    --file /usr/bin/pager $(if $(ZONE_FILE),--map $(ZONE_FILE)=/etc/localtime)
+    --file /usr/bin/pager $(if $(ZONE_FILE),--map $(ZONE_FILE)=/etc/localtime) \
+    $(if $(ZONE_TREE),--tree $(ZONE_TREE) --exclude $(ZONE_TREE)/localtime) $(if $(ZONE_NAME),--text /etc/timezone=$(ZONE_NAME))
 ESP_SCRIPTS += $(ROOT_IMAGE)
 BOOT_FILES  += root.img
 

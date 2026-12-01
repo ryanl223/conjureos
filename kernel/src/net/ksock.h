@@ -38,3 +38,4 @@ void ksock_names(const ksock_t *s, uint32_t *local_ip, uint16_t *local_port, uin
 uint32_t *ksock_activity(ksock_t *s);      // goes up whenever something arrives or changes
 uint32_t ksock_dns_server(void);           // 0 if none is known
 uint32_t ksock_address(void);              // this machine's address, or 0 while it has none
+uint32_t ksock_gateway(void);              // and the way out of its network

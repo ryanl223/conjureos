@@ -228,6 +228,8 @@ int64_t socket_setopt(uint64_t fd, int level, int option, uint64_t value, uint64
 int64_t socket_getopt(uint64_t fd, int level, int option, uint64_t value, uint64_t len_ptr);
 uint32_t socket_dns_server(void);  // IPv4 address in network byte order, or 0
 uint32_t socket_address(void);     // this machine's own, likewise
+uint32_t socket_gateway(void);
+const uint8_t *socket_hardware_address(void);  // six bytes, or NULL without a network card
 
 // Files whose contents are made up when they are opened (proc.c).
 enum { PROC_MAPS = 1, PROC_STATUS, PROC_STAT, PROC_MEMINFO, PROC_UPTIME, PROC_LOADAVG, PROC_CPU_STAT, PROC_RESOLV, PROC_STATM, PROC_CONJURE };
@@ -239,6 +241,7 @@ void tty_poll(void);  // moves typed keys into the input of the terminal on the 
 void tty_inject(int console, const char *text);
 int tty_take(int console);
 void tty_flush(int console);
+void tty_resized(void);
 bool tty_owned(int console);
 bool tty_readable(int console);
 bool tty_raw(int console);

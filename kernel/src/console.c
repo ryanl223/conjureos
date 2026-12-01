@@ -61,8 +61,14 @@ static bool translate(uint8_t key, uint8_t mods) {
     case KEY_END:       cursor_key('F', mods); return true;
     case KEY_DELETE:    numbered_key(3, mods); return true;
     case 0x49:          numbered_key(2, mods); return true;  // Insert
-    case 0x4b:          numbered_key(5, mods); return true;  // Page Up
-    case 0x4e:          numbered_key(6, mods); return true;  // Page Down
+    case 0x4b: case 0x4e:  // Page Up and Page Down
+        if ((mods & MOD_SHIFT) && !(mods & (MOD_ALT | MOD_CTRL))) {  // with Shift: look back through what has scrolled away
+            int page = (int)fbcon_rows() - 2;
+            fbcon_look_back(key == 0x4b ? page : -page);
+            return false;
+        }
+        numbered_key(key == 0x4b ? 5 : 6, mods);
+        return true;
     case 0x3a: case 0x3b: case 0x3c: case 0x3d:              // F1 to F4
         if (mods & MOD_ALT) {                                // with Alt: show that console
             console_switch(key - 0x3a);

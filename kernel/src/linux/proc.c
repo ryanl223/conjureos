@@ -8,7 +8,7 @@
 // reading them at that moment. Each is written out afresh when opened.
 
 inode_t *proc_snapshot(int which) {
-    static char text[1024];
+    static char text[2048];
     inode_t *out = vfs_new_unlinked(S_IFREG | 0444);
     int n = 0, threads = 0, processes = 0;
     for (process_t *p = process_first(); p; p = p->next) {

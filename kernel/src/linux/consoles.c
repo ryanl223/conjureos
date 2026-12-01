@@ -1,4 +1,5 @@
 #include "linux/consoles.h"
+#include "io.h"
 #include "lib.h"
 #include "linux/process.h"
 #include "linux/store.h"
@@ -6,6 +7,7 @@
 #include "mm.h"
 #include "rtc.h"
 #include "time.h"
+#include <stdarg.h>
 
 // Colours of the status line.
 #define BLUE   0x61afef
@@ -31,6 +33,12 @@ static uint64_t status_at;
 static uint32_t status_seen;
 static bool started;
 static uint64_t started_at;
+static char zone[64] = "UTC";    // the time zone, as a name under /usr/share/zoneinfo
+
+// Requests to carry out at start-up, in the form /dev/conjure takes them.
+// The Settings page of the start screen writes this file.
+#define SETTINGS  "/root/.config/conjure/settings"
+#define ZONE_INFO "/usr/share/zoneinfo/"
 
 #define HOME_OWN      "/root/.config/conjure/home.py"
 #define HOME_BUILT_IN "/boot/apps/home.py"
@@ -109,8 +117,13 @@ static void status_line(void) {
         ksnprintf(text, sizeof text, "%s ", consoles[i].name);
         c = fbcon_status_text(c, text, on ? DARK : SOFT, on ? BLUE : FBCON_STATUS_BG, on);
         // Something has been written there since it was last looked at.
-        if (!on && fbcon_unseen(i)) c = fbcon_status_text(c, i == CONSOLE_CLAUDE ? "✻ " : "• ", ORANGE, FBCON_STATUS_BG, false);
+        // (Not the start screen: it redraws its clock, which is not news.)
+        if (!on && i != CONSOLE_HOME && fbcon_unseen(i)) c = fbcon_status_text(c, i == CONSOLE_CLAUDE ? "✻ " : "• ", ORANGE, FBCON_STATUS_BG, false);
         c++;
+    }
+    if (fbcon_looking_back() && cols >= 100) {
+        ksnprintf(text, sizeof text, " ↑ %u lines back ", fbcon_looking_back());
+        fbcon_status_text(c + 1, text, DARK, ORANGE, false);
     }
     if (cols < 80) {
         fbcon_status_show();
@@ -139,16 +152,63 @@ static void status_line(void) {
 static uint32_t status_signature(void) {
     uint32_t s = (uint32_t)fbcon_selected() | (uint32_t)(rtc_now() / 60 % 1440) << 4 | (uint32_t)(socket_address() != 0) << 16;
     for (int i = 0; i < CONSOLES; i++) s |= (uint32_t)fbcon_unseen(i) << (17 + i);
-    return s ^ (uint32_t)(store_active() ? store_used_kib() >> 10 : 0) << 21 ^ (uint32_t)utc_offset << 8;
+    return s ^ (uint32_t)(store_active() ? store_used_kib() >> 10 : 0) << 21 ^ (uint32_t)utc_offset << 8 ^ fbcon_looking_back() * 2654435761u ^
+           fbcon_columns() << 24;
 }
 
 // ---- looking after the consoles ----
 
+// The whole of a small text file; false if there is none.
+static bool read_text(const char *path, char *buf, size_t size) {
+    inode_t *inode;
+    if (vfs_lookup(vfs_root(), path, true, &inode) != 0 || !inode_is(inode, S_IFREG)) return false;
+    int64_t n = vfs_read(inode, 0, buf, size - 1);
+    if (n < 0) return false;
+    buf[n] = '\0';
+    return true;
+}
+
+// The time zone programs find in /etc/localtime. False for a name there is
+// no zone of in the image.
+static bool set_zone(const char *name, size_t len) {
+    char path[sizeof ZONE_INFO + sizeof zone];
+    inode_t *inode;
+    if (!len || len >= sizeof zone || name[0] == '/') return false;
+    for (size_t i = 0; i < len; i++) {
+        char ch = name[i];
+        bool letter = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+        if (!letter && ch != '_' && ch != '-' && ch != '+' && ch != '/') return false;  // (no dots: nothing leads out of the directory)
+    }
+    ksnprintf(path, sizeof path, "%s%.*s", ZONE_INFO, (int)len, name);
+    if (vfs_lookup(vfs_root(), path, true, &inode) != 0 || !inode_is(inode, S_IFREG)) return false;
+    vfs_set_link("/etc/localtime", path);
+    memcpy(zone, name, len);
+    zone[len] = '\0';
+    return true;
+}
+
 void consoles_init(void) {
+    static char text[2048];
     for (int i = 0; i < CONSOLES; i++) tty_reset(i, 0);
     started = true;
     started_at = time_us();
     wanted = CONSOLE_HOME;
+
+    // The zone the image was built with, unless the settings name another.
+    if (read_text("/etc/timezone", text, sizeof text)) {
+        size_t len = 0;
+        while (text[len] && text[len] != '\n') len++;
+        set_zone(text, len);
+    }
+    if (read_text(SETTINGS, text, sizeof text)) {
+        for (char *line = text; *line;) {
+            char *end = line;
+            while (*end && *end != '\n') end++;
+            if (end > line && *line != '#' && consoles_control(line, (uint64_t)(end - line)) < 0)
+                kprintf("consoles: %s: not understood: %.*s\n", SETTINGS, (int)(end - line), line);
+            line = *end ? end + 1 : end;
+        }
+    }
 }
 
 void consoles_tick(void) {
@@ -226,6 +286,24 @@ int64_t consoles_control(const char *text, uint64_t len) {
         typed[n - 7] = '\r';
         typed[n - 6] = '\0';
         console_switch(CONSOLE_PYTHON);
+    } else if (starts_with(text, n, "text-size ")) {
+        // "auto", or the width and height of a character in pixels, as
+        // /proc/conjure lists them: "12x24".
+        const char *want = text + 10;
+        uint64_t len = n - 10;
+        int size = -2;
+        unsigned w, h;
+        char name[16];
+        if (len == 4 && memcmp(want, "auto", 4) == 0) size = -1;
+        for (unsigned i = 0; size == -2 && fbcon_text_size(i, &w, &h); i++) {
+            ksnprintf(name, sizeof name, "%ux%u", w, h);
+            if (strlen(name) == len && memcmp(name, want, len) == 0) size = (int)i;
+        }
+        if (size == -2 || !fbcon_set_text_size(size)) return -22;
+        tty_resized();
+        status_at = 0;
+    } else if (starts_with(text, n, "time-zone ")) {
+        if (!set_zone(text + 10, n - 10)) return -22;
     } else if (starts_with(text, n, "utc-offset ")) {
         int sign = 1, value = 0;
         uint64_t i = 11;
@@ -238,16 +316,49 @@ int64_t consoles_control(const char *text, uint64_t len) {
     return (int64_t)len;
 }
 
+// Adds a line to the description, if it fits.
+static void line(char *buf, size_t size, int *n, const char *fmt, ...) {
+    if ((size_t)*n + 1 >= size) return;
+    va_list args;
+    va_start(args, fmt);
+    int more = kvsnprintf(buf + *n, size - (size_t)*n, fmt, args);
+    va_end(args);
+    if (more > 0) *n = (size_t)*n + (size_t)more < size ? *n + more : (int)size - 1;
+}
+
 int consoles_describe(char *buf, size_t size) {
-    uint32_t ip = socket_address();
-    int n = ksnprintf(buf, size, "shown: %d\n", fbcon_selected() + 1);
+    int n = 0;
+    unsigned w, h;
+    line(buf, size, &n, "shown: %d\n", fbcon_selected() + 1);
     for (int i = 0; i < CONSOLES; i++)
-        n += ksnprintf(buf + n, size - (size_t)n, "console %d: %s %s\n", i + 1, consoles[i].name,
-                       i == CONSOLE_PYTHON || consoles[i].pid ? "running" : "idle");
-    if (ip) n += ksnprintf(buf + n, size - (size_t)n, "address: %u.%u.%u.%u\n", ip & 0xff, ip >> 8 & 0xff, ip >> 16 & 0xff, ip >> 24);
-    if (store_active()) n += ksnprintf(buf + n, size - (size_t)n, "storage: %lu %lu\n", store_used_kib(), store_size_kib());
-    n += ksnprintf(buf + n, size - (size_t)n, "memory: %lu %lu\n", pmm_total_kb() - pmm_free_kb(), pmm_total_kb());
-    n += ksnprintf(buf + n, size - (size_t)n, "claude: %s\n", exists("/usr/bin/claude") ? "installed" : "absent");
-    n += ksnprintf(buf + n, size - (size_t)n, "screen: %u %u\n", fbcon_columns(), fbcon_rows());
+        line(buf, size, &n, "console %d: %s %s\n", i + 1, consoles[i].name, i == CONSOLE_PYTHON || consoles[i].pid ? "running" : "idle");
+    uint32_t ip = socket_address(), gateway = socket_gateway(), dns = socket_dns_server();
+    if (ip) line(buf, size, &n, "address: %u.%u.%u.%u\n", ip & 0xff, ip >> 8 & 0xff, ip >> 16 & 0xff, ip >> 24);
+    if (ip && gateway) line(buf, size, &n, "gateway: %u.%u.%u.%u\n", gateway & 0xff, gateway >> 8 & 0xff, gateway >> 16 & 0xff, gateway >> 24);
+    if (ip && dns) line(buf, size, &n, "dns: %u.%u.%u.%u\n", dns & 0xff, dns >> 8 & 0xff, dns >> 16 & 0xff, dns >> 24);
+    const uint8_t *mac = socket_hardware_address();
+    if (mac) line(buf, size, &n, "network-card: %02x:%02x:%02x:%02x:%02x:%02x\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    if (store_active()) line(buf, size, &n, "storage: %lu %lu\n", store_used_kib(), store_size_kib());
+    line(buf, size, &n, "memory: %lu %lu\n", pmm_total_kb() - pmm_free_kb(), pmm_total_kb());
+    line(buf, size, &n, "claude: %s\n", exists("/usr/bin/claude") ? "installed" : "absent");
+    line(buf, size, &n, "screen: %u %u\n", fbcon_columns(), fbcon_rows());
+    line(buf, size, &n, "resolution: %u %u\n", fbcon_pixels_wide(), fbcon_pixels_high());
+    fbcon_text_size_now(&w, &h);
+    line(buf, size, &n, "text-size: %ux%u %s\n", w, h, fbcon_text_size_chosen() < 0 ? "auto" : "set");
+    line(buf, size, &n, "text-sizes:");
+    for (unsigned i = 0; fbcon_text_size(i, &w, &h); i++) line(buf, size, &n, " %ux%u", w, h);
+    line(buf, size, &n, "\n");
+    line(buf, size, &n, "time-zone: %s\n", zone);
+    line(buf, size, &n, "uptime: %lu\n", time_us() / 1000000);
+
+    // The processor's name for itself, if it has one.
+    uint32_t regs[13] = {0}, top, unused;
+    cpuid(0x80000000, 0, &top, &unused, &unused, &unused);
+    if (top >= 0x80000004) {
+        for (uint32_t i = 0; i < 3; i++) cpuid(0x80000002 + i, 0, &regs[4 * i], &regs[4 * i + 1], &regs[4 * i + 2], &regs[4 * i + 3]);
+        const char *name = (const char *)regs;
+        while (*name == ' ') name++;
+        line(buf, size, &n, "processor: %s\n", name);
+    }
     return n;
 }

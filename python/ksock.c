@@ -373,6 +373,11 @@ uint32_t ksock_address(void) {
     return ip4_addr_get_u32(netif_ip4_addr(netif_default));
 }
 
+uint32_t ksock_gateway(void) {
+    if (!ksock_address()) return 0;
+    return ip4_addr_get_u32(netif_ip4_gw(netif_default));
+}
+
 uint32_t ksock_dns_server(void) {
     if (!conjure_net_started()) return 0;
     return ip_addr_get_ip4_u32(dns_getserver(0));

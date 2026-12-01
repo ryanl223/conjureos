@@ -29,6 +29,11 @@ bool consoles_linux_focused(void);
 //   switch N           show console N (1 to 4), starting its program
 //   python TEXT        type TEXT at the built-in Python prompt, and show it
 //   utc-offset MINUTES what to add to UTC for the clock in the status line
+//   text-size WxH      the size of a character in pixels, one of those
+//                      /proc/conjure lists, or "auto" for what suits the screen
+//   time-zone NAME     as under /usr/share/zoneinfo: "Europe/Lisbon"
+// Lines of the same form in /root/.config/conjure/settings are carried out
+// at start-up.
 int64_t consoles_control(const char *text, uint64_t len);
 
 // The text of /proc/conjure: what a start screen wants to know, as lines
