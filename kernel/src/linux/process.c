@@ -300,6 +300,36 @@ int64_t linux_mremap(uint64_t old, uint64_t old_len, uint64_t new_len, int flags
     return fresh;
 }
 
+// Advice about memory use. The kinds that say "I no longer need what is in
+// here" are acted on, because programs count on reading zeroes afterwards.
+int64_t linux_madvise(uint64_t addr, uint64_t len, int advice) {
+    if ((addr & (PAGE_SIZE - 1)) || addr >= USER_TOP || len > USER_TOP - addr) return -EINVAL;
+    if (advice == 4 || advice == 8) release_pages(addr, addr + page_up(len));  // MADV_DONTNEED, MADV_FREE
+    return 0;
+}
+
+void process_write_maps(inode_t *out) {
+    char line[128];
+    uint64_t pos = 0;
+    const mm_t *mm = current->mm;
+    for (int i = 0; i < mm->nvmas; i++) {
+        const vma_t *v = &mm->vmas[i];
+        const char *what = v->end == STACK_TOP ? "[stack]" : v->start >= mm->brk_start && v->end <= mm->brk && mm->brk > mm->brk_start ? "[heap]" : "";
+        int n = ksnprintf(line, sizeof line, "%lx-%lx %c%c%cp %08lx 00:00 %lu %s\n", v->start, v->end, (v->prot & PROT_READ) ? 'r' : '-',
+                          (v->prot & PROT_WRITE) ? 'w' : '-', (v->prot & PROT_EXEC) ? 'x' : '-', v->file ? v->offset : 0,
+                          v->file ? v->file->ino : 0, what);
+        vfs_write(out, pos, line, (uint64_t)n);
+        pos += (uint64_t)n;
+    }
+}
+
+uint64_t process_memory_size(const process_t *p) {
+    uint64_t total = 0;
+    for (int i = 0; p->mm && i < p->mm->nvmas; i++)
+        if (p->mm->vmas[i].prot) total += p->mm->vmas[i].end - p->mm->vmas[i].start;
+    return total;
+}
+
 int64_t linux_mprotect(uint64_t addr, uint64_t len, int prot) {
     if ((addr & (PAGE_SIZE - 1)) || addr >= USER_TOP || len > USER_TOP - addr) return -EINVAL;
     return vma_protect(addr, addr + page_up(len), prot) ? 0 : -ENOMEM;
@@ -641,6 +671,19 @@ void thread_exit(int status) {
 void process_block(int wait) {
     current->state = PROC_BLOCKED;
     current->wait = wait;
+}
+
+int64_t process_wait_retry(int64_t timeout_us) {
+    uint64_t now = time_us();
+    if (timeout_us >= 0) {
+        if (!current->timeout_at) current->timeout_at = now + (uint64_t)timeout_us;
+        else if (now >= current->timeout_at) {
+            current->timeout_at = 0;
+            return 0;
+        }
+    }
+    process_block(WAIT_RETRY);
+    return -ERESTARTSYS;
 }
 
 // Some drivers are built to use SSE, and a program's floating-point

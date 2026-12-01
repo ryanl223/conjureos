@@ -44,7 +44,15 @@ enum {
     SYS_rt_sigsuspend = 130, SYS_getpriority = 140, SYS_setpriority = 141, SYS_tkill = 200, SYS_futex = 202,
     SYS_sched_getaffinity = 204, SYS_clock_nanosleep = 230, SYS_tgkill = 234, SYS_pselect6 = 270,
     SYS_ppoll = 271, SYS_pipe2 = 293, SYS_clone3 = 435, SYS_mremap = 25, SYS_flock = 73, SYS_setfsuid = 122,
-    SYS_setfsgid = 123, SYS_fallocate = 285,
+    SYS_setfsgid = 123, SYS_fallocate = 285, SYS_epoll_create = 213, SYS_clock_getres = 229, SYS_epoll_wait = 232,
+    SYS_epoll_ctl = 233, SYS_epoll_pwait = 281, SYS_timerfd_create = 283, SYS_eventfd = 284,
+    SYS_timerfd_settime = 286, SYS_timerfd_gettime = 287, SYS_eventfd2 = 290, SYS_epoll_create1 = 291,
+    SYS_close_range = 436, SYS_epoll_pwait2 = 441, SYS_capget = 125, SYS_membarrier = 324, SYS_mlock = 149,
+    SYS_socket = 41, SYS_connect = 42, SYS_accept = 43, SYS_sendto = 44, SYS_recvfrom = 45, SYS_sendmsg = 46,
+    SYS_recvmsg = 47, SYS_shutdown = 48, SYS_bind = 49, SYS_listen = 50, SYS_getsockname = 51, SYS_getpeername = 52,
+    SYS_socketpair = 53, SYS_setsockopt = 54, SYS_getsockopt = 55, SYS_accept4 = 288, SYS_recvmmsg = 299,
+    SYS_sendmmsg = 307,
+    SYS_munlock = 150, SYS_sched_setaffinity = 203, SYS_setrlimit = 160, SYS_getrlimit = 97, SYS_io_uring_setup = 425,
 };
 
 static bool user_ok(uint64_t ptr, uint64_t len) {
@@ -59,22 +67,6 @@ static int64_t sys_clock_gettime(uint64_t clock, uint64_t out) {
     int64_t ts[2] = {(int64_t)(us / 1000000), (int64_t)(us % 1000000) * 1000};
     memcpy((void *)out, ts, sizeof ts);
     return 0;
-}
-
-// For the calls that wait by looking again: parks the process until its next
-// turn, or reports that the time it was willing to wait (negative: for ever)
-// has run out.
-static int64_t wait_or_time_out(int64_t timeout_us) {
-    uint64_t now = time_us();
-    if (timeout_us >= 0) {
-        if (!current->timeout_at) current->timeout_at = now + (uint64_t)timeout_us;
-        else if (now >= current->timeout_at) {
-            current->timeout_at = 0;
-            return 0;
-        }
-    }
-    process_block(WAIT_RETRY);
-    return -ERESTARTSYS;
 }
 
 // A struct timespec (or timeval, with a different unit) as microseconds.
@@ -98,7 +90,7 @@ static int64_t sys_poll(uint64_t fds, uint64_t count, int64_t timeout_us) {
         current->timeout_at = 0;
         return ready;
     }
-    return wait_or_time_out(timeout_us);
+    return process_wait_retry(timeout_us);
 }
 
 static int64_t sys_select(uint64_t count, uint64_t sets[3], int64_t timeout_us) {
@@ -120,7 +112,7 @@ static int64_t sys_select(uint64_t count, uint64_t sets[3], int64_t timeout_us) 
                 ready++;
             }
         }
-    if (!ready && timeout_us != 0) return wait_or_time_out(timeout_us);
+    if (!ready && timeout_us != 0) return process_wait_retry(timeout_us);
     current->timeout_at = 0;
     for (int s = 0; s < 3; s++)
         if (sets[s]) {
@@ -217,7 +209,8 @@ void syscall_dispatch(struct user_regs *r) {
     case SYS_mremap: ret = linux_mremap(a, b, c, (int)d); break;
     case SYS_mprotect: ret = linux_mprotect(a, b, (int)c); break;
     case SYS_brk: ret = linux_brk(a); break;
-    case SYS_madvise: ret = 0; break;
+    case SYS_madvise: ret = linux_madvise(a, b, (int)c); break;
+    case SYS_mlock: case SYS_munlock: ret = 0; break;  // nothing is ever paged out
 
     // Processes.
     // After a fork the child goes first: it is usually about to become
@@ -232,6 +225,7 @@ void syscall_dispatch(struct user_regs *r) {
         yield = ret > 0 && !(a & 0x10000);  // a new process goes first; a new thread waits its turn
         break;
     case SYS_clone3: ret = -ENOSYS; break;  // the C library falls back to clone
+    case SYS_io_uring_setup: ret = -ENOSYS; break;  // event loops fall back to epoll
     case SYS_execve: ret = process_exec(r, a, b, c); break;
     case SYS_wait4:
         if (d && user_ok(d, 144)) memset((void *)d, 0, 144);  // resource usage: none recorded
@@ -281,6 +275,43 @@ void syscall_dispatch(struct user_regs *r) {
         break;
     }
 
+    case SYS_close_range: ret = fs_close_range(a, b, (int)c); break;
+    case SYS_epoll_create: ret = event_epoll_create(0); break;
+    case SYS_epoll_create1: ret = event_epoll_create((int)a); break;
+    case SYS_epoll_ctl: ret = event_epoll_ctl(a, (int)b, c, d); break;
+    case SYS_epoll_wait: case SYS_epoll_pwait:  // the second can also swap the signal mask, which is not done
+        ret = event_epoll_wait(a, b, (int)c, (int)d < 0 ? -1 : (int64_t)(int)d * 1000);
+        break;
+    case SYS_epoll_pwait2:
+        if (d && !user_ok(d, 16)) { ret = -EFAULT; break; }
+        ret = event_epoll_wait(a, b, (int)c, d ? user_time(d, 1000, 1) : -1);
+        break;
+    case SYS_eventfd: ret = event_eventfd(a, 0); break;
+    case SYS_eventfd2: ret = event_eventfd(a, (int)b); break;
+    case SYS_timerfd_create: ret = event_timerfd_create((int)a, (int)b); break;
+    case SYS_timerfd_settime: ret = event_timerfd_settime(a, (int)b, c, d); break;
+    case SYS_timerfd_gettime: ret = event_timerfd_gettime(a, b); break;
+
+    // Sockets.
+    case SYS_socket: ret = socket_create((int)a, (int)b, (int)c); break;
+    case SYS_socketpair: ret = socket_pair((int)a, (int)b, (int)c, d); break;
+    case SYS_connect: ret = socket_connect(a, b, c); break;
+    case SYS_bind: ret = socket_bind(a, b, c); break;
+    case SYS_listen: ret = socket_listen(a, (int)b); break;
+    case SYS_accept: ret = socket_accept(a, b, c, 0); break;
+    case SYS_accept4: ret = socket_accept(a, b, c, (int)d); break;
+    case SYS_sendto: ret = socket_sendto(a, b, c, (int)d, e, f); break;
+    case SYS_recvfrom: ret = socket_recvfrom(a, b, c, (int)d, e, f); break;
+    case SYS_sendmsg: ret = socket_message(a, b, (int)c, true); break;
+    case SYS_recvmsg: ret = socket_message(a, b, (int)c, false); break;
+    case SYS_sendmmsg: ret = socket_messages(a, b, c, (int)d, true); break;
+    case SYS_recvmmsg: ret = socket_messages(a, b, c, (int)d, false); break;
+    case SYS_shutdown: ret = socket_shutdown(a, (int)b); break;
+    case SYS_getsockname: ret = socket_name(a, b, c, false); break;
+    case SYS_getpeername: ret = socket_name(a, b, c, true); break;
+    case SYS_setsockopt: ret = socket_setopt(a, (int)b, (int)c, d, e); break;
+    case SYS_getsockopt: ret = socket_getopt(a, (int)b, (int)c, d, e); break;
+
     // Signals.
     case SYS_rt_sigaction: ret = signal_action((int)a, b, c); break;
     case SYS_rt_sigprocmask: ret = signal_mask((int)a, b, c); break;
@@ -320,7 +351,28 @@ void syscall_dispatch(struct user_regs *r) {
     case SYS_getuid: case SYS_geteuid: case SYS_getgid: case SYS_getegid: case SYS_getgroups: ret = 0; break;
     case SYS_setuid: case SYS_setgid: case SYS_setreuid: case SYS_setregid: case SYS_setgroups:
     case SYS_setresuid: case SYS_setresgid: case SYS_setpriority:
-    case SYS_set_robust_list: case SYS_sigaltstack:
+    case SYS_set_robust_list: case SYS_sigaltstack: case SYS_sched_setaffinity: case SYS_setrlimit:
+        ret = 0;
+        break;
+    case SYS_getrlimit:
+        if (!user_ok(b, 16)) { ret = -EFAULT; break; }
+        {
+            uint64_t limit[2] = {a == 3 ? 8ULL << 20 : a == 7 ? MAX_FDS : ~0ULL, a == 7 ? MAX_FDS : ~0ULL};
+            memcpy((void *)b, limit, sizeof limit);
+        }
+        ret = 0;
+        break;
+    case SYS_capget:  // capabilities: all of them, there being one all-powerful user
+        if (b && user_ok(b, 24)) memset((void *)b, 0xff, 24);
+        ret = 0;
+        break;
+    case SYS_membarrier: ret = a == 0 ? 0 : -EINVAL; break;  // asked what it supports: nothing (one CPU needs none of it)
+    case SYS_clock_getres:
+        if (b) {
+            if (!user_ok(b, 16)) { ret = -EFAULT; break; }
+            int64_t resolution[2] = {0, 1000};
+            memcpy((void *)b, resolution, sizeof resolution);
+        }
         ret = 0;
         break;
     case SYS_getresuid: case SYS_getresgid:
@@ -367,7 +419,7 @@ void syscall_dispatch(struct user_regs *r) {
     case SYS_prlimit64:
         if (d) {
             if (!user_ok(d, 16)) { ret = -EFAULT; break; }
-            uint64_t limit[2] = {a == 3 ? 8ULL << 20 : a == 7 ? 256 : ~0ULL, a == 7 ? 256 : ~0ULL};  // 3: stack, 7: open files
+            uint64_t limit[2] = {a == 3 ? 8ULL << 20 : a == 7 ? MAX_FDS : ~0ULL, a == 7 ? MAX_FDS : ~0ULL};  // 3: stack, 7: open files
             memcpy((void *)d, limit, sizeof limit);
         }
         ret = 0;

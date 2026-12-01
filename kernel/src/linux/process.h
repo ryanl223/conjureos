@@ -138,6 +138,12 @@ bool process_alive(const process_t *p);                // a thread that has not 
 void process_block(int wait);                          // then return -ERESTARTSYS
 void process_sleep(uint64_t until);                    // the call completes; the process rests
 void process_poll(void);                               // gives the device drivers and the terminal a turn
+// For calls that wait by looking again: parks the thread until its next
+// turn (returning -ERESTARTSYS), or returns 0 once the time it was willing
+// to wait, in microseconds, has run out. Negative means for ever.
+int64_t process_wait_retry(int64_t timeout_us);
+void process_write_maps(inode_t *out);                 // the text of /proc/self/maps
+uint64_t process_memory_size(const process_t *p);      // bytes of address space mapped
 int64_t process_clone(struct user_regs *r, uint64_t flags, uint64_t stack, uint64_t parent_tid, uint64_t child_tid, uint64_t tls);
 int64_t process_exec(struct user_regs *r, uint64_t path, uint64_t argv, uint64_t envp);
 int64_t process_wait(int64_t pid, uint64_t status, int options);
@@ -148,6 +154,7 @@ int64_t linux_mmap(uint64_t addr, uint64_t len, int prot, int flags, int64_t fd,
 int64_t linux_munmap(uint64_t addr, uint64_t len);
 int64_t linux_mremap(uint64_t addr, uint64_t old_len, uint64_t new_len, int flags);
 int64_t linux_mprotect(uint64_t addr, uint64_t len, int prot);
+int64_t linux_madvise(uint64_t addr, uint64_t len, int advice);
 int64_t linux_brk(uint64_t addr);
 
 // Futexes: the kernel's half of the locks and condition variables threads use.
@@ -168,6 +175,38 @@ int64_t signal_suspend(uint64_t mask);
 int64_t signal_return(struct user_regs *r);
 int64_t signal_kill(int64_t pid, int sig);
 int64_t signal_kill_thread(int tid, int sig);
+
+// Event queues, counters and timers that have descriptors (event.c).
+struct open_file;
+void event_forget_file(struct open_file *f);
+int64_t event_epoll_create(int flags);
+int64_t event_epoll_ctl(uint64_t epfd, int op, uint64_t fd, uint64_t event);
+int64_t event_epoll_wait(uint64_t epfd, uint64_t events, int64_t max, int64_t timeout_us);
+int64_t event_eventfd(uint64_t initial, int flags);
+int64_t event_timerfd_create(int clock, int flags);
+int64_t event_timerfd_settime(uint64_t fd, int flags, uint64_t new_value, uint64_t old_value);
+int64_t event_timerfd_gettime(uint64_t fd, uint64_t value);
+
+// Sockets (socket.c).
+int64_t socket_create(int domain, int type, int protocol);
+int64_t socket_pair(int domain, int type, int protocol, uint64_t out);
+int64_t socket_connect(uint64_t fd, uint64_t addr, uint64_t len);
+int64_t socket_bind(uint64_t fd, uint64_t addr, uint64_t len);
+int64_t socket_listen(uint64_t fd, int backlog);
+int64_t socket_accept(uint64_t fd, uint64_t addr, uint64_t len_ptr, int flags);
+int64_t socket_sendto(uint64_t fd, uint64_t buf, uint64_t len, int flags, uint64_t addr, uint64_t addr_len);
+int64_t socket_recvfrom(uint64_t fd, uint64_t buf, uint64_t len, int flags, uint64_t addr, uint64_t addr_len_ptr);
+int64_t socket_message(uint64_t fd, uint64_t msg, int flags, bool sending);
+int64_t socket_messages(uint64_t fd, uint64_t list, uint64_t count, int flags, bool sending);
+int64_t socket_shutdown(uint64_t fd, int how);
+int64_t socket_name(uint64_t fd, uint64_t addr, uint64_t len_ptr, bool peer);
+int64_t socket_setopt(uint64_t fd, int level, int option, uint64_t value, uint64_t len);
+int64_t socket_getopt(uint64_t fd, int level, int option, uint64_t value, uint64_t len_ptr);
+uint32_t socket_dns_server(void);  // IPv4 address in network byte order, or 0
+
+// Files whose contents are made up when they are opened (proc.c).
+enum { PROC_MAPS = 1, PROC_STATUS, PROC_STAT, PROC_MEMINFO, PROC_UPTIME, PROC_LOADAVG, PROC_CPU_STAT, PROC_RESOLV };
+inode_t *proc_snapshot(int which);
 
 // The terminal.
 void tty_reset(int pgid);

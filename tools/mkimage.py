@@ -5,6 +5,8 @@ The image is an MBR-partitioned disk with one FAT32 EFI system partition
 holding the tree. It boots in QEMU and can be written to a USB stick as is.
 
     mkimage.py <source directory> <output image> [size in MiB]
+
+Without a size the image is made big enough for what goes in it.
 """
 import math
 import os
@@ -149,7 +151,14 @@ def main():
     if len(sys.argv) not in (3, 4):
         raise SystemExit(__doc__)
     source, output = sys.argv[1], sys.argv[2]
-    megabytes = int(sys.argv[3]) if len(sys.argv) == 4 else 64
+    if len(sys.argv) == 4:
+        megabytes = int(sys.argv[3])
+    else:
+        # Room for the files and the filesystem's own tables, with some to
+        # spare, in steps of 32 MiB and never less than 64.
+        content = sum(os.path.getsize(os.path.join(folder, name))
+                      for folder, _, names in os.walk(source) for name in names)
+        megabytes = max(64, -(-(content * 9 // 8 + (16 << 20)) // (32 << 20)) * 32)
     total = megabytes * 1024 * 1024 // SECTOR
 
     volume = Fat32(total - PART_START)

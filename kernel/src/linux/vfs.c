@@ -3,6 +3,7 @@
 #include "heap.h"
 #include "lib.h"
 #include "linux/errno.h"
+#include "linux/process.h"
 #include "mm.h"
 #include "rtc.h"
 
@@ -28,6 +29,11 @@ static inode_t *new_inode(uint32_t mode) {
     i->ino = next_ino++;
     i->mtime = (int64_t)rtc_now();
     return i;
+}
+
+// A file with no name anywhere: it lasts as long as someone holds it.
+inode_t *vfs_new_unlinked(uint32_t mode) {
+    return new_inode(mode);
 }
 
 void vfs_hold(inode_t *inode) {
@@ -445,12 +451,39 @@ void vfs_init(void) {
     add_text("/etc/os-release", "NAME=\"ConjureOS\"\nID=conjureos\nPRETTY_NAME=\"ConjureOS\"\n");
     add_text("/proc/version", "Linux version 6.1.0-conjureos (ConjureOS)\n");
     add_text("/proc/cpuinfo", "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: ConjureOS virtual processor\n\n");
-    add_text("/proc/self/maps", "");
     add_text("/proc/mounts", "none / tmpfs rw 0 0\n");
-    char meminfo[128];
-    ksnprintf(meminfo, sizeof meminfo, "MemTotal: %lu kB\nMemFree: %lu kB\nMemAvailable: %lu kB\n", pmm_total_kb(),
-              pmm_free_kb(), pmm_free_kb());
-    add_text("/proc/meminfo", meminfo);
+    add_text("/proc/filesystems", "nodev\ttmpfs\n");
+    add_text("/proc/self/cgroup", "0::/\n");
+    add_text("/proc/sys/kernel/osrelease", "6.1.0-conjureos\n");
+    add_text("/proc/sys/kernel/pid_max", "4194304\n");
+    add_text("/proc/sys/vm/overcommit_memory", "0\n");
+    add_text("/proc/sys/vm/max_map_count", "65530\n");
+    add_text("/sys/devices/system/cpu/online", "0\n");
+    add_text("/sys/devices/system/cpu/possible", "0\n");
+    add_text("/sys/devices/system/cpu/present", "0\n");
+    add_text("/etc/hosts", "127.0.0.1 localhost conjureos\n");
+    add_text("/etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files dns\n");
+    // These describe whoever reads them, at that moment (proc.c).
+    static const struct { const char *path; int which; } live[] = {
+        {"/proc/self/maps", PROC_MAPS}, {"/proc/self/status", PROC_STATUS}, {"/proc/self/stat", PROC_STAT},
+        {"/proc/meminfo", PROC_MEMINFO}, {"/proc/uptime", PROC_UPTIME}, {"/proc/loadavg", PROC_LOADAVG},
+        {"/proc/stat", PROC_CPU_STAT}, {"/etc/resolv.conf", PROC_RESOLV},
+    };
+    for (unsigned i = 0; i < sizeof live / sizeof live[0]; i++) {
+        inode_t *node = vfs_add_file(live[i].path, NULL, 0, S_IFREG | 0444, false);
+        if (node) node->dev = live[i].which;
+    }
+
+    // The certificate authorities TLS libraries trust, where they look for them.
+    if (vfs_lookup(root, "/boot/py/ca-certificates.crt", true, &(inode_t *){0}) == 0) {
+        inode_t *existing;
+        if (vfs_lookup(root, "/etc/ssl/certs/ca-certificates.crt", false, &existing) != 0)
+            vfs_set_link("/etc/ssl/certs/ca-certificates.crt", "/boot/py/ca-certificates.crt");
+        if (vfs_lookup(root, "/etc/ssl/cert.pem", false, &existing) != 0) vfs_set_link("/etc/ssl/cert.pem", "certs/ca-certificates.crt");
+        // OpenSSL as Debian and Ubuntu build it looks under /usr/lib/ssl.
+        if (vfs_lookup(root, "/usr/lib/ssl/cert.pem", false, &existing) != 0)
+            vfs_set_link("/usr/lib/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt");
+    }
 
     // busybox is many commands in one program, chosen by the name it is run
     // under; give each its name.

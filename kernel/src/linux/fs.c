@@ -34,17 +34,8 @@ typedef struct pipe {
     uint8_t *data;
     uint32_t head, len;
     int readers, writers;  // open ends of each kind
+    uint32_t activity;     // goes up whenever something is put in, taken out or closed
 } pipe_t;
-
-// An open file. Descriptors made by dup or inherited across fork share one
-// of these, and so share its position.
-typedef struct open_file {
-    inode_t *inode;
-    pipe_t *pipe;  // for the two ends of a pipe; which end is in the access mode
-    uint64_t pos;
-    int flags;
-    int refs;
-} open_file_t;
 
 static char path_a[PATH_MAX], path_b[PATH_MAX];  // scratch; the kernel runs one call at a time
 
@@ -69,6 +60,10 @@ static open_file_t *file_of(uint64_t fd) {
     return fd < MAX_FDS ? current->files->fds[fd] : NULL;
 }
 
+open_file_t *fs_file(uint64_t fd) {
+    return file_of(fd);
+}
+
 static int64_t install(open_file_t *f, uint64_t lowest, bool cloexec) {
     for (uint64_t fd = lowest; fd < MAX_FDS; fd++) {
         if (current->files->fds[fd]) continue;
@@ -82,9 +77,12 @@ static int64_t install(open_file_t *f, uint64_t lowest, bool cloexec) {
 
 static void drop(open_file_t *f) {
     if (--f->refs) return;
+    event_forget_file(f);  // no event queue should go on watching it
+    if (f->ops) f->ops->close(f);
     if (f->pipe) {
         if ((f->flags & O_ACCMODE) == 0) f->pipe->readers--;
         else f->pipe->writers--;
+        f->pipe->activity++;
         if (!f->pipe->readers && !f->pipe->writers) {
             kfree(f->pipe->data);
             kfree(f->pipe);
@@ -104,6 +102,28 @@ static int64_t open_inode(inode_t *inode, int flags, uint64_t lowest) {
         f->refs = 1;
         drop(f);
     }
+    return fd;
+}
+
+// Gives one of the kinds of thing that are not files in the tree a
+// descriptor. If that fails the object is still the caller's to free.
+int64_t fs_install(const file_ops_t *ops, void *object, uint32_t mode, int flags) {
+    static uint64_t next_ino = 1ULL << 32;
+    inode_t *inode = kzalloc(sizeof *inode);  // not in the tree: it exists while this is open
+    inode->mode = mode;
+    inode->ino = next_ino++;
+    open_file_t *f = kzalloc(sizeof *f);
+    f->inode = inode;
+    f->flags = 2 | (flags & O_NONBLOCK);  // readable and writable
+    int64_t fd = install(f, 0, flags & O_CLOEXEC);
+    if (fd < 0) {
+        kfree(f);
+        kfree(inode);
+        return fd;
+    }
+    vfs_hold(inode);
+    f->ops = ops;
+    f->object = object;
     return fd;
 }
 
@@ -198,6 +218,16 @@ int64_t fs_open(int64_t dirfd, uint64_t path, int flags, uint32_t mode) {
     if (err) return err;
 
     bool writing = (flags & O_ACCMODE) != 0;
+    if (inode_is(inode, S_IFREG) && inode->dev) {
+        // A file whose contents the kernel makes up when asked, such as
+        // /proc/self/maps: what is opened is a copy made at this moment.
+        if (writing) return -EACCES;
+        inode = proc_snapshot(inode->dev);
+        vfs_hold(inode);
+        int64_t fd = open_inode(inode, flags & ~(O_CREAT | O_TRUNC), 0);
+        vfs_release(inode);
+        return fd;
+    }
     if (inode_is(inode, S_IFLNK)) return -ELOOP;  // only reachable with O_NOFOLLOW
     if (inode_is(inode, S_IFDIR) && writing) return -EISDIR;
     if ((flags & O_DIRECTORY) && !inode_is(inode, S_IFDIR)) return -ENOTDIR;
@@ -232,6 +262,7 @@ int64_t fs_pipe(uint64_t out, int flags) {
             return -EMFILE;
         }
         current->files->fds[fd[end]]->pipe = pipe;
+        current->files->fds[fd[end]]->activity = &pipe->activity;
         if (end) pipe->writers++;
         else pipe->readers++;
     }
@@ -254,6 +285,7 @@ static int64_t pipe_read(open_file_t *f, uint8_t *buf, uint64_t len) {
     for (uint64_t i = 0; i < n; i++) buf[i] = pipe->data[(pipe->head + i) % PIPE_SIZE];
     pipe->head = (pipe->head + (uint32_t)n) % PIPE_SIZE;
     pipe->len -= (uint32_t)n;
+    pipe->activity++;
     return (int64_t)n;
 }
 
@@ -268,14 +300,19 @@ static int64_t pipe_write(open_file_t *f, const uint8_t *buf, uint64_t len) {
     uint64_t n = len < PIPE_SIZE - pipe->len ? len : PIPE_SIZE - pipe->len;
     for (uint64_t i = 0; i < n; i++) pipe->data[(pipe->head + pipe->len + i) % PIPE_SIZE] = buf[i];
     pipe->len += (uint32_t)n;
+    pipe->activity++;
     return (int64_t)n;
 }
 
 // What can be done with a descriptor right now, as poll() reports it.
 int fs_poll_events(uint64_t fd) {
-    enum { IN = 1, OUT = 4, ERR = 8, HUP = 16, NVAL = 32 };
     open_file_t *f = file_of(fd);
-    if (!f) return NVAL;
+    return f ? fs_poll_file(f) : 32;  // POLLNVAL
+}
+
+int fs_poll_file(open_file_t *f) {
+    enum { IN = 1, OUT = 4, ERR = 8, HUP = 16 };
+    if (f->ops) return f->ops->poll(f);
     if (f->pipe) {
         if ((f->flags & O_ACCMODE) == 0) return (f->pipe->len ? IN : 0) | (f->pipe->writers ? 0 : HUP);
         return (f->pipe->len < PIPE_SIZE ? OUT : 0) | (f->pipe->readers ? 0 : ERR);
@@ -305,10 +342,19 @@ static int64_t device_write(inode_t *inode, const void *buf, uint64_t len) {
     return (int64_t)len;
 }
 
+// Turns "nothing there yet" from a kind that never waits into a wait, for a
+// descriptor that is meant to block.
+static int64_t or_wait(open_file_t *f, int64_t result) {
+    if (result != -EAGAIN || (f->flags & O_NONBLOCK)) return result;
+    process_block(WAIT_RETRY);  // looks again on its next turn
+    return -ERESTARTSYS;
+}
+
 static int64_t read_at(open_file_t *f, uint64_t buf, uint64_t len, uint64_t *pos) {
     if (!len) return 0;
     if (!user_ok(buf, len)) return -EFAULT;
     if ((f->flags & O_ACCMODE) == 1) return -EBADF;
+    if (f->ops) return or_wait(f, f->ops->read ? f->ops->read(f, (void *)buf, len) : -EINVAL);
     if (f->pipe) return pipe_read(f, (uint8_t *)buf, len);
     if (inode_is(f->inode, S_IFDIR)) return -EISDIR;
     if (inode_is(f->inode, S_IFCHR)) return device_read(f->inode, (void *)buf, len);
@@ -321,6 +367,7 @@ static int64_t write_at(open_file_t *f, uint64_t buf, uint64_t len, uint64_t *po
     if (!len) return 0;
     if (!user_ok(buf, len)) return -EFAULT;
     if ((f->flags & O_ACCMODE) == 0) return -EBADF;
+    if (f->ops) return or_wait(f, f->ops->write ? f->ops->write(f, (const void *)buf, len) : -EINVAL);
     if (f->pipe) return pipe_write(f, (const uint8_t *)buf, len);
     if (inode_is(f->inode, S_IFCHR)) return device_write(f->inode, (const void *)buf, len);
     if (f->flags & O_APPEND) *pos = f->inode->size;
@@ -372,7 +419,7 @@ int64_t fs_vector(uint64_t fd, uint64_t iov, uint64_t count, bool write) {
 int64_t fs_lseek(uint64_t fd, int64_t offset, int whence) {
     open_file_t *f = file_of(fd);
     if (!f) return -EBADF;
-    if (f->pipe || inode_is(f->inode, S_IFCHR)) return -ESPIPE;
+    if (f->pipe || f->ops || inode_is(f->inode, S_IFCHR)) return -ESPIPE;
     int64_t base = whence == 0 ? 0 : whence == 1 ? (int64_t)f->pos : whence == 2 ? (int64_t)f->inode->size : -1;
     if (base < 0 || base + offset < 0) return -EINVAL;
     f->pos = (uint64_t)(base + offset);
@@ -673,7 +720,26 @@ int64_t fs_ioctl(uint64_t fd, uint64_t request, uint64_t arg) {
         f->flags = (f->flags & ~O_NONBLOCK) | (*(const int *)arg ? O_NONBLOCK : 0);
         return 0;
     }
+    if (request == 0x5451 || request == 0x5450) {  // FIOCLEX, FIONCLEX: close-on-exec on and off
+        current->files->cloexec[fd] = request == 0x5451;
+        return 0;
+    }
+    if (f->ops) return f->ops->ioctl ? f->ops->ioctl(f, request, arg) : -ENOTTY;
+    if (request == 0x541b && f->pipe && user_ok(arg, 4)) {  // FIONREAD
+        *(int *)arg = (int)f->pipe->len;
+        return 0;
+    }
     return inode_is(f->inode, S_IFCHR) && f->inode->dev == DEV_TTY ? tty_ioctl(request, arg) : -ENOTTY;
+}
+
+int64_t fs_close_range(uint64_t first, uint64_t last, int flags) {
+    if (first > last || (flags & ~4)) return -EINVAL;
+    for (uint64_t fd = first; fd <= last && fd < MAX_FDS; fd++) {
+        if (!current->files->fds[fd]) continue;
+        if (flags & 4) current->files->cloexec[fd] = true;  // CLOSE_RANGE_CLOEXEC
+        else fs_close(fd);
+    }
+    return 0;
 }
 
 int64_t fs_umask(uint32_t mask) {
@@ -684,7 +750,7 @@ int64_t fs_umask(uint32_t mask) {
 
 inode_t *fs_regular_file(uint64_t fd) {
     open_file_t *f = file_of(fd);
-    return f && inode_is(f->inode, S_IFREG) ? f->inode : NULL;
+    return f && !f->ops && inode_is(f->inode, S_IFREG) ? f->inode : NULL;
 }
 
 // ---- finding programs ----

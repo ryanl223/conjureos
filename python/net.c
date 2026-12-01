@@ -71,6 +71,7 @@ static void net_poll(void) {
         pbuf_take(p, frame, len);
         if (netif.input(p, &netif) != ERR_OK) pbuf_free(p);
     }
+    netif_poll_all();  // delivers what the machine sent to itself
     sys_check_timeouts();
     if (!announced && dhcp_supplied_address(&netif)) {
         announced = true;
@@ -79,6 +80,10 @@ static void net_poll(void) {
         kprintf(", DNS %s\n", ipaddr_ntoa(dns_getserver(0)));
     }
     in_poll = false;
+}
+
+bool conjure_net_started(void) {
+    return started;
 }
 
 void conjure_net_init(void) {

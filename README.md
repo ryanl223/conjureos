@@ -5,8 +5,8 @@ with two goals: play native games and vibe code on it, on real hardware.
 
 It boots straight into a Python prompt. Games can be written in C or in
 Python, and with a network connection Claude can write them for you from
-inside the OS. It is also learning to run unmodified Linux programs, with the
-aim of running Claude Code itself.
+inside the OS. It also runs unmodified Linux programs, among them a shell,
+CPython and Node.js, with the aim of running Claude Code itself.
 
 ![The Python prompt on ConjureOS](docs/prompt.png)
 ![Ember, the first game, running on ConjureOS](docs/ember.png)
@@ -47,6 +47,14 @@ What works today:
 - Threads: a process can have many, sharing its memory and files, with the
   futex call that locks, condition variables and joins are built on.
   Programs using pthreads run, as does Python's `threading`.
+- Sockets for Linux programs: TCP and UDP over IPv4 (through the same lwIP
+  stack), loopback, and local socket pairs, with `epoll`, `eventfd` and
+  `timerfd` for event loops. Name lookups go through the C library's own
+  resolver, and TLS is the program's own: Python's `urllib` and Node's
+  `https` and `fetch` make verified HTTPS requests.
+- Node.js 22 runs when added to the root filesystem image: its prompt,
+  the file system, child processes, worker threads, and HTTP servers and
+  clients.
 - Dynamic linking: programs that use shared libraries are started through
   the real Linux dynamic linker, with the libraries coming from a root
   filesystem image made from the build machine's files. Files are mapped
@@ -67,8 +75,10 @@ Known gaps:
 - The kernel's own shell (Python) and drivers still run in kernel mode, and
   drivers poll instead of using interrupts. The one interrupt in use is the
   timer that shares the CPU among Linux programs.
-- Linux compatibility is still partial: no sockets or `epoll` yet, and only
-  one CPU core is used, so threads take turns rather than run in parallel. File
+- Linux compatibility is still partial. Only one CPU core is used, so
+  threads take turns rather than run in parallel. There is no IPv6, no
+  local sockets with names in the filesystem, and descriptors cannot be
+  passed over a socket. File
   locks are granted without being enforced, and changes made through a
   shared mapping of a file are not written back to it. Stopping a job with Ctrl-Z is not implemented, `ps` and `top`
   show nothing because `/proc` has no entries for individual processes, and
@@ -200,10 +210,17 @@ standard library:
 >>> conjure.exec('python3', '-c', 'print(2**100)')
 ```
 
-To add other programs, name them when building:
+To add other programs, name them when building; `ROOT_TREES` adds whole
+directories. Node.js as packaged by Debian and Ubuntu, for example, keeps
+part of itself under `/usr/share/nodejs`:
 
 ```
 make run ROOT_PROGRAMS="/usr/bin/file /usr/bin/xxd"
+make run ROOT_PROGRAMS=/usr/bin/node ROOT_TREES=/usr/share/nodejs
+```
+
+```python
+>>> conjure.exec('node', '-e', 'fetch("https://example.org").then(r => console.log(r.status))')
 ```
 
 The image is loaded into memory whole at boot, so it counts against the
@@ -247,10 +264,10 @@ are there for anything lower-level.
 | `kernel/src/usb/` | xHCI controller, hub and keyboard drivers |
 | `kernel/src/net/` | Network card driver |
 | `kernel/src/arch/` | Segments, the timer interrupt, and the entry to and exit from user mode |
-| `kernel/src/linux/` | Linux compatibility: processes and the scheduler, the program loader, system calls, signals, the terminal, the filesystem |
+| `kernel/src/linux/` | Linux compatibility: processes, threads and the scheduler, the program loader, system calls, signals, futexes, the terminal, the filesystem, event queues and sockets |
 | `kernel/src/game/` | Ember |
 | `user/` | Linux test programs |
-| `python/` | The MicroPython port: configuration, glue for the console, network and TLS, and the `conjure` module |
+| `python/` | The MicroPython port: configuration, glue for the console, network and TLS, the `conjure` module, and the kernel's TCP and UDP endpoints (`ksock.c`, built with the network stack) |
 | `python/scripts/` | Python scripts that end up on the boot volume |
 | `libc/` | The small C library ported code is built against |
 | `tools/mkimage.py` | Packs the boot files into a FAT32 disk image |
@@ -267,9 +284,8 @@ ConjureOS itself:
    `/dev` and `/proc` entries programs expect.~~ Done.
 3. ~~Processes: a timer interrupt and a scheduler, `fork`, `exec` and `wait`,
    pipes and signals. The milestone is an interactive shell.~~ Done.
-4. Dynamic linking, threads, event polling and sockets. The milestones are
-   Python, then Node or Bun. Dynamic linking and threads are done and
-   CPython runs; event polling and sockets are next.
+4. ~~Dynamic linking, threads, event polling and sockets. The milestones are
+   Python, then Node or Bun.~~ Done: CPython and Node.js run.
 5. A fuller terminal (colour, cursor movement, a Unicode font) and storage
    that survives a reboot.
 6. Claude Code.

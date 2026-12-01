@@ -191,6 +191,7 @@ int64_t tty_ioctl(uint64_t request, uint64_t arg) {
         q_head = q_len = lines = edit_len = 0;
         return 0;
     }
+    if (request == 0x80045430) return -ENOTTY;  // TIOCGPTN: "which pseudo-terminal is this?" It is not one.
     // Reported once each, to show what is still missing.
     static uint64_t seen[8];
     for (int i = 0; i < 8; i++) {

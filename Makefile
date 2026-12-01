@@ -96,15 +96,17 @@ endif
 # machine, with the shared libraries they need, at the paths they have here.
 # By default that is the C library (for the dynamically linked test
 # programs) and, if installed, Python with its standard library. Add more
-# with ROOT_PROGRAMS="/usr/bin/foo /usr/bin/bar".
+# programs with ROOT_PROGRAMS="/usr/bin/foo /usr/bin/bar" and whole
+# directories with ROOT_TREES="/usr/share/foo".
 ROOT_IMAGE    := $(ESP)/boot/root.img
 DYN_PROGS     := $(addsuffix -dyn,$(filter-out tiny,$(USER_PROGS)))
 HOST_PYTHON   := $(shell command -v python3 2>/dev/null)
 PYTHON_STDLIB := $(if $(HOST_PYTHON),$(shell python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))'))
 ROOT_PROGRAMS ?=
+ROOT_TREES    ?=
 ROOT_ARGS     := $(foreach p,$(DYN_PROGS),--map $(BUILD)/user/$(p)=/usr/bin/$(p)) \
     $(foreach p,$(HOST_PYTHON) $(ROOT_PROGRAMS),--program $(p)) \
-    $(if $(PYTHON_STDLIB),--tree $(PYTHON_STDLIB)) \
+    $(if $(PYTHON_STDLIB),--tree $(PYTHON_STDLIB)) $(foreach t,$(ROOT_TREES),--tree $(t)) \
     $(foreach t,test idlelib tkinter turtledemo ensurepip pydoc_data,--exclude '$(PYTHON_STDLIB)/$(t)') \
     --exclude '*/config-3*' --exclude '*/_tkinter*' \
     $(foreach t,v/vt100 l/linux x/xterm,--file /usr/share/terminfo/$(t) --file /lib/terminfo/$(t))
@@ -157,7 +159,14 @@ $(BUILD)/user/%-dyn: user/%.c
 	@mkdir -p $(dir $@)
 	gcc -O2 -o $@ $< -lpthread
 
-$(ROOT_IMAGE): tools/mkroot.py Makefile $(addprefix $(BUILD)/user/,$(DYN_PROGS))
+# Rebuilt when what goes into it changes, which includes ROOT_PROGRAMS given
+# on the command line; the list is kept in a file to notice that.
+$(BUILD)/root.args: FORCE
+	@mkdir -p $(dir $@)
+	$(file >$@.new,$(ROOT_ARGS))
+	@cmp -s $@.new $@ || mv $@.new $@
+
+$(ROOT_IMAGE): tools/mkroot.py Makefile $(BUILD)/root.args $(addprefix $(BUILD)/user/,$(DYN_PROGS))
 	@mkdir -p $(dir $@)
 	python3 tools/mkroot.py $@ $(ROOT_ARGS)
 

@@ -36,6 +36,7 @@ SRC_C = \
     modconjure.c \
     modfile.c \
     net.c \
+    ksock.c \
     shared/libc/printf.c \
     shared/readline/readline.c \
     shared/runtime/gchelper_generic.c \

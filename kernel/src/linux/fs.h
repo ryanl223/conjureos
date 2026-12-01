@@ -7,6 +7,38 @@
 
 struct process;
 struct files;
+struct pipe;
+struct open_file;
+
+// What can be done to something that has a descriptor but is not a file in
+// the tree: an event queue, a timer, a socket. None of these wait: where
+// there is nothing to read or no room to write they return -EAGAIN, and
+// the caller does the waiting if the descriptor is a blocking one.
+typedef struct file_ops {
+    int64_t (*read)(struct open_file *f, void *buf, uint64_t len);
+    int64_t (*write)(struct open_file *f, const void *buf, uint64_t len);
+    int (*poll)(struct open_file *f);   // the POLLIN, POLLOUT, ... bits that hold right now
+    void (*close)(struct open_file *f); // the last descriptor for it has gone
+    int64_t (*ioctl)(struct open_file *f, uint64_t request, uint64_t arg);
+} file_ops_t;
+
+// An open file. Descriptors made by dup or inherited across fork share one
+// of these, and so share its position.
+typedef struct open_file {
+    inode_t *inode;
+    struct pipe *pipe;      // for the two ends of a pipe; which end is in the access mode
+    const file_ops_t *ops;  // for the kinds above...
+    void *object;           // ...and which one it is
+    uint32_t *activity;     // counts the arrivals that edge-triggered polling reports; may be NULL
+    uint64_t pos;
+    int flags;
+    int refs;
+} open_file_t;
+
+// For the code that provides such kinds.
+int64_t fs_install(const file_ops_t *ops, void *object, uint32_t mode, int flags);  // a new descriptor, or -errno
+open_file_t *fs_file(uint64_t fd);
+int fs_poll_file(open_file_t *f);
 void fs_files_init(struct process *p);              // descriptors 0-2 on the terminal, working directory /
 struct files *fs_files_copy(const struct files *from);
 void fs_files_drop(struct files *files);            // closes everything, if nobody else is using them
@@ -14,6 +46,7 @@ void fs_files_exec(struct process *p);              // closes what is marked clo
 
 int64_t fs_pipe(uint64_t out, int flags);
 int fs_poll_events(uint64_t fd);             // POLLIN, POLLOUT, ... as they stand now
+int64_t fs_close_range(uint64_t first, uint64_t last, int flags);
 
 int64_t fs_open(int64_t dirfd, uint64_t path, int flags, uint32_t mode);
 int64_t fs_close(uint64_t fd);

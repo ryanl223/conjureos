@@ -64,6 +64,7 @@ bool vfs_entry(inode_t *dir, uint64_t index, const char **name, inode_t **inode)
 int vfs_path(inode_t *dir, char *buf, size_t size);
 
 // Holding on to an inode that might otherwise be deleted meanwhile.
+inode_t *vfs_new_unlinked(uint32_t mode);  // a file with no name; freed when released by its last holder
 void vfs_hold(inode_t *inode);
 void vfs_release(inode_t *inode);
 
