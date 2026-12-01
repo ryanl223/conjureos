@@ -57,8 +57,8 @@ CFLAGS := -g -O2 -std=gnu11 -Wall -Wextra \
 LDFLAGS := -nostdlib -static -no-pie \
     -Wl,-z,max-page-size=0x1000 -Wl,--build-id=none -Wl,-T,kernel/linker.lds
 
-SRCS := $(shell find kernel/src libc/src -name '*.c' | sort)
-OBJS := $(SRCS:%.c=$(BUILD)/obj/%.o)
+SRCS := $(shell find kernel/src libc/src -name '*.c' -o -name '*.S' | sort)
+OBJS := $(patsubst %,$(BUILD)/obj/%.o,$(basename $(SRCS)))
 
 # q35 without the PS/2 controller, like the real board: the only keyboard is
 # a USB one behind the xHCI controller. The network card is an Intel e1000
@@ -74,7 +74,23 @@ QEMU_FLAGS := -M q35,i8042=off -enable-kvm -cpu host -m 512 \
     -serial stdio
 
 ESP_SCRIPTS := $(SCRIPTS:python/scripts/%=$(ESP)/boot/py/%) $(ESP)/boot/py/ca-certificates.crt
-BOOT_FILES  := $(notdir $(SCRIPTS)) ca-certificates.crt
+BOOT_FILES  := $(addprefix py/,$(notdir $(SCRIPTS))) py/ca-certificates.crt
+
+# Linux test programs: built here as ordinary static Linux executables by the
+# host's compiler, and run unmodified by ConjureOS (conjure.exec('hello')).
+USER_PROGS  := $(patsubst user/%.c,%,$(wildcard user/*.c))
+ESP_SCRIPTS += $(addprefix $(ESP)/boot/bin/,$(USER_PROGS))
+BOOT_FILES  += $(addprefix bin/,$(USER_PROGS))
+
+# If the host has a statically linked busybox, it comes along as a larger
+# piece of real Linux software to try (conjure.exec('busybox', 'uname', '-a')).
+BUSYBOX := $(shell command -v busybox 2>/dev/null)
+ifneq ($(BUSYBOX),)
+ifneq ($(shell file -L $(BUSYBOX) 2>/dev/null | grep -c "statically linked"),0)
+ESP_SCRIPTS += $(ESP)/boot/bin/busybox
+BOOT_FILES  += bin/busybox
+endif
+endif
 
 # The Claude client reads an Anthropic API key from the boot volume. It is
 # taken from the ANTHROPIC_API_KEY environment variable, or else from
@@ -83,7 +99,7 @@ BOOT_FILES  := $(notdir $(SCRIPTS)) ca-certificates.crt
 API_KEY_FILE := $(ESP)/boot/py/anthropic-api-key.txt
 ifneq ($(strip $(ANTHROPIC_API_KEY))$(wildcard local/anthropic-api-key.txt),)
 ESP_SCRIPTS += $(API_KEY_FILE)
-BOOT_FILES  += anthropic-api-key.txt
+BOOT_FILES  += py/anthropic-api-key.txt
 endif
 
 .PHONY: all run clean distclean FORCE
@@ -102,6 +118,27 @@ run: all $(BUILD)/ovmf_vars.fd
 $(BUILD)/obj/%.o: %.c Makefile
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/obj/%.o: %.S Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+# tiny.c has no C library at all; the others link the host's statically.
+$(BUILD)/user/tiny: user/tiny.c
+	@mkdir -p $(dir $@)
+	gcc -O2 -static -nostdlib -ffreestanding -fno-stack-protector -o $@ $<
+
+$(BUILD)/user/%: user/%.c
+	@mkdir -p $(dir $@)
+	gcc -O2 -static -o $@ $<
+
+$(ESP)/boot/bin/%: $(BUILD)/user/%
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(ESP)/boot/bin/busybox: $(BUSYBOX)
+	@mkdir -p $(dir $@)
+	cp $< $@
 
 $(KERNEL): $(OBJS) $(PYLIB) kernel/linker.lds
 	$(CC) $(LDFLAGS) $(OBJS) $(PYLIB) -o $@
@@ -126,7 +163,7 @@ $(ESP)/boot/conjure.elf: $(KERNEL)
 $(ESP)/boot/limine/limine.conf: limine.conf $(SCRIPTS) Makefile FORCE
 	@mkdir -p $(dir $@)
 	cp $< $@
-	@for f in $(BOOT_FILES); do echo "    module_path: boot():/boot/py/$$f" >> $@; done
+	@for f in $(BOOT_FILES); do echo "    module_path: boot():/boot/$$f" >> $@; done
 
 $(ESP)/boot/py/%: python/scripts/%
 	@mkdir -p $(dir $@)
@@ -177,7 +214,7 @@ $(BUILD)/ovmf_vars.fd: $(OVMF_VARS)
 	cp $< $@
 
 clean:
-	rm -rf $(BUILD)/obj $(BUILD)/python $(KERNEL) $(ESP) $(IMAGE)
+	rm -rf $(BUILD)/obj $(BUILD)/python $(BUILD)/user $(KERNEL) $(ESP) $(IMAGE)
 
 distclean:
 	rm -rf $(BUILD)

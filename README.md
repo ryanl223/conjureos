@@ -5,7 +5,8 @@ with two goals: play native games and vibe code on it, on real hardware.
 
 It boots straight into a Python prompt. Games can be written in C or in
 Python, and with a network connection Claude can write them for you from
-inside the OS.
+inside the OS. It is also learning to run unmodified Linux programs, with the
+aim of running Claude Code itself.
 
 ![The Python prompt on ConjureOS](docs/prompt.png)
 ![Ember, the first game, running on ConjureOS](docs/ember.png)
@@ -38,12 +39,19 @@ What works today:
   build machine's list of trusted authorities.
 - A Claude client in Python: chat at the prompt, ask for a program, and run
   what it wrote with `/run`.
+- Linux programs: statically linked x86-64 Linux executables run unmodified
+  in user mode, one at a time, with their own address space and the Linux
+  system-call interface. A static glibc test program and busybox applets
+  (`echo`, `uname`, `date`, `seq`, `expr`, `printf`, `cal`, `sh -c`) work.
 - Two small games: **Ember** (in C) and **Rain** (in Python).
 
 Known gaps:
 
-- Everything runs in kernel mode in one address space, and drivers poll
-  instead of using interrupts.
+- The kernel's own shell (Python) and drivers still run in kernel mode, and
+  drivers poll instead of using interrupts.
+- Linux compatibility is at its first stage: no files, no second process
+  (`fork`), no threads, no signals, no dynamic linking and no sockets yet. A
+  Linux program that never makes a system call cannot be interrupted.
 - No sound and no storage. There is no filesystem, so Python cannot open
   files; scripts are loaded read-only at boot.
 - The only network card supported is the emulated one. There is no driver yet
@@ -61,7 +69,7 @@ Known gaps:
 On Ubuntu or Debian:
 
 ```
-sudo apt install build-essential python3 qemu-system-x86 ovmf curl ca-certificates
+sudo apt install build-essential python3 qemu-system-x86 ovmf curl ca-certificates file
 make run
 ```
 
@@ -96,6 +104,7 @@ At the `>>>` prompt:
 >>> conjure.run('rain')    # run one; Esc leaves the game
 >>> conjure.ember()        # the built-in game, written in C
 >>> conjure.run('claude')  # chat with Claude (needs an API key, see below)
+>>> conjure.exec('hello')  # run a Linux program; returns its exit status
 ```
 
 Ctrl-C stops a running script and Ctrl-D resets the interpreter.
@@ -120,6 +129,24 @@ starts a fresh conversation and `/quit` leaves. If a program fails, the error
 is passed along with your next message, so "fix it" is enough. The model
 (`claude-opus-5-5`) and how hard it thinks are constants at the top of
 [`claude.py`](python/scripts/claude.py).
+
+### Linux programs
+
+`conjure.exec(name, *arguments)` runs a statically linked Linux executable
+from the boot volume, with the console as its terminal, and returns its exit
+status. Ctrl-C at its input ends it.
+
+```python
+>>> conjure.exec('hello', 'ask')
+>>> conjure.exec('busybox', 'cal')
+>>> conjure.exec('busybox', 'sh', '-c', 'echo hi')
+```
+
+The programs in [`user/`](user) are built by the host's compiler as ordinary
+Linux executables and are not modified for ConjureOS. If the build machine has
+a statically linked `busybox`, that is copied onto the boot volume as well.
+A system call that is not implemented yet is reported on the console the first
+time a program uses it.
 
 ### Writing a game in Python
 
@@ -152,7 +179,10 @@ are there for anything lower-level.
 | `kernel/src/` | Boot, log, memory, PCI, timing, clock, input, console, graphics |
 | `kernel/src/usb/` | xHCI controller, hub and keyboard drivers |
 | `kernel/src/net/` | Network card driver |
+| `kernel/src/arch/` | Segments and the entry to and exit from user mode |
+| `kernel/src/linux/` | Linux compatibility: processes, the program loader, system calls |
 | `kernel/src/game/` | Ember |
+| `user/` | Linux test programs |
 | `python/` | The MicroPython port: configuration, glue for the console, network and TLS, and the `conjure` module |
 | `python/scripts/` | Python scripts that end up on the boot volume |
 | `libc/` | The small C library ported code is built against |
@@ -161,10 +191,24 @@ are there for anything lower-level.
 
 ## Roadmap
 
-1. First boot on real hardware.
-2. A network driver for the real board, so Claude works there too.
-3. User mode, a fuller C library and a filesystem, then CPython.
-4. A native driver for a modern Radeon card: a long shot, and a long way off.
+The main line of work is Linux compatibility, towards running Claude Code on
+ConjureOS itself:
+
+1. ~~Static Linux programs, one at a time.~~ Done.
+2. Files: a filesystem in memory, the file system calls, and the usual
+   `/dev` and `/proc` entries programs expect.
+3. Processes: a timer interrupt and a scheduler, `fork`, `exec` and `wait`,
+   pipes and signals. The milestone is an interactive shell.
+4. Dynamic linking, threads, event polling and sockets. The milestones are
+   Python, then Node or Bun.
+5. A fuller terminal (colour, cursor movement, a Unicode font) and storage
+   that survives a reboot.
+6. Claude Code.
+
+Alongside it:
+
+- First boot on real hardware, and a network driver for the real board.
+- A native driver for a modern Radeon card: a long shot, and a long way off.
 
 ## Licence
 

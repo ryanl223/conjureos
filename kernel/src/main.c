@@ -1,9 +1,11 @@
+#include "arch/gdt.h"
 #include "boot.h"
 #include "cpu.h"
 #include "fbcon.h"
 #include "gfx.h"
 #include "idt.h"
 #include "lib.h"
+#include "linux/process.h"
 #include "mm.h"
 #include "net/nic.h"
 #include "pci.h"
@@ -21,10 +23,12 @@ void kmain(void) {
     kprintf("ConjureOS: booting\n");
     if (boot_fb) kprintf("fb: %lux%lu, %u bpp\n", boot_fb->width, boot_fb->height, boot_fb->bpp);
 
+    gdt_init();
     idt_init();
     time_init();
     rtc_init();
     mm_init();
+    linux_init();
     pci_init();
 
     int usb_controllers = 0;

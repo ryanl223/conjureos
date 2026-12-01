@@ -14,6 +14,7 @@
 // boot memory map; freed pages go on a list threaded through the pages
 // themselves and are reused first.
 static uint64_t region, next_page, free_list, total_pages;
+static uint64_t kernel_space;
 
 void *phys_to_virt(uint64_t phys) {
     return (void *)(phys + hhdm_offset);
@@ -30,6 +31,14 @@ void mm_init(void) {
     region = 0;
     next_page = 0;
     kprintf("mm: %lu MiB usable\n", total_pages * PAGE_SIZE >> 20);
+
+    // Every address space shares the kernel half by copying its 256 top-level
+    // entries. Fill in all of them now, so that a kernel mapping made later
+    // lands in a table every address space already points to.
+    kernel_space = read_cr3() & PTE_ADDR;
+    uint64_t *top = phys_to_virt(kernel_space);
+    for (int i = 256; i < 512; i++)
+        if (!(top[i] & PTE_PRESENT)) top[i] = pmm_alloc() | PTE_PRESENT | PTE_WRITE;
 }
 
 uint64_t pmm_alloc(void) {
@@ -58,18 +67,85 @@ void pmm_free(uint64_t phys) {
     free_list = phys;
 }
 
-static void map_page(uint64_t virt, uint64_t phys, uint64_t flags) {
-    uint64_t *table = phys_to_virt(read_cr3() & PTE_ADDR);
+// Finds the page table entry for an address, making the tables on the way
+// down if asked to. NULL if there is none, or a large page is in the way.
+static uint64_t *find_entry(uint64_t space, uint64_t virt, bool create, uint64_t table_flags) {
+    uint64_t *table = phys_to_virt(space);
     for (int level = 3; level > 0; level--) {
         uint64_t *entry = &table[(virt >> (12 + 9 * level)) & 0x1ff];
-        if (!(*entry & PTE_PRESENT)) *entry = pmm_alloc() | PTE_PRESENT | PTE_WRITE;
-        else if (*entry & PTE_HUGE) return;  // already covered by a large page
+        if (!(*entry & PTE_PRESENT)) {
+            if (!create) return NULL;
+            *entry = pmm_alloc() | table_flags;
+        } else if (*entry & PTE_HUGE) {
+            return NULL;
+        }
         table = phys_to_virt(*entry & PTE_ADDR);
     }
-    uint64_t *entry = &table[(virt >> 12) & 0x1ff];
-    if (*entry & PTE_PRESENT) return;
-    *entry = phys | flags;
+    return &table[(virt >> 12) & 0x1ff];
+}
+
+static void flush(uint64_t virt) {
     __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory");
+}
+
+static void map_page(uint64_t virt, uint64_t phys, uint64_t flags) {
+    uint64_t *entry = find_entry(kernel_space, virt, true, PTE_PRESENT | PTE_WRITE);
+    if (!entry || (*entry & PTE_PRESENT)) return;  // already mapped, perhaps by a large page
+    *entry = phys | flags;
+    flush(virt);
+}
+
+uint64_t vm_kernel(void) {
+    return kernel_space;
+}
+
+uint64_t vm_create(void) {
+    uint64_t space = pmm_alloc();
+    memcpy((uint64_t *)phys_to_virt(space) + 256, (uint64_t *)phys_to_virt(kernel_space) + 256, 256 * 8);
+    return space;
+}
+
+static void free_tables(uint64_t table_phys, int level) {
+    uint64_t *table = phys_to_virt(table_phys);
+    for (int i = 0; i < (level == 3 ? 256 : 512); i++) {
+        if (!(table[i] & PTE_PRESENT)) continue;
+        if (level > 0) free_tables(table[i] & PTE_ADDR, level - 1);
+        else pmm_free(table[i] & PTE_ADDR);
+    }
+    if (level < 3) pmm_free(table_phys);
+}
+
+void vm_destroy(uint64_t space) {
+    free_tables(space, 3);  // at the top level, only the lower (user) half
+    pmm_free(space);
+}
+
+void vm_activate(uint64_t space) {
+    write_cr3(space);
+}
+
+void vm_map(uint64_t space, uint64_t virt, uint64_t phys, uint64_t flags) {
+    // Tables on the way down allow everything; the last level decides.
+    uint64_t *entry = find_entry(space, virt, true, PTE_PRESENT | PTE_WRITE | VM_USER);
+    if (!entry) panic("vm_map: large page in the way at 0x%lx", virt);
+    *entry = phys | flags;
+    flush(virt);
+}
+
+uint64_t vm_unmap(uint64_t space, uint64_t virt) {
+    uint64_t *entry = find_entry(space, virt, false, 0);
+    if (!entry || !(*entry & PTE_PRESENT)) return 0;
+    uint64_t phys = *entry & PTE_ADDR;
+    *entry = 0;
+    flush(virt);
+    return phys;
+}
+
+void vm_reprotect(uint64_t space, uint64_t virt, uint64_t flags) {
+    uint64_t *entry = find_entry(space, virt, false, 0);
+    if (!entry || !(*entry & PTE_PRESENT)) return;
+    *entry = (*entry & PTE_ADDR) | flags;
+    flush(virt);
 }
 
 void *map_mmio(uint64_t phys, uint64_t size) {

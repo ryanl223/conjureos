@@ -13,3 +13,18 @@ void pmm_free(uint64_t phys);
 // through map_mmio().
 void *phys_to_virt(uint64_t phys);
 void *map_mmio(uint64_t phys, uint64_t size);
+
+// Address spaces. Each is a top-level page table: its upper half is the
+// kernel's, shared by all of them; its lower half belongs to one process.
+#define VM_PRESENT (1ULL << 0)
+#define VM_WRITE   (1ULL << 1)
+#define VM_USER    (1ULL << 2)
+#define VM_NOEXEC  (1ULL << 63)
+
+uint64_t vm_kernel(void);              // the kernel's own address space
+uint64_t vm_create(void);              // a new one with an empty lower half
+void vm_destroy(uint64_t space);       // frees its lower half and every page mapped there
+void vm_activate(uint64_t space);
+void vm_map(uint64_t space, uint64_t virt, uint64_t phys, uint64_t flags);
+uint64_t vm_unmap(uint64_t space, uint64_t virt);  // returns the page that was there, or 0
+void vm_reprotect(uint64_t space, uint64_t virt, uint64_t flags);  // no effect if nothing is mapped

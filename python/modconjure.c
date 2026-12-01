@@ -18,6 +18,7 @@
 #include "game/ember.h"
 #include "gfx.h"
 #include "input.h"
+#include "linux/process.h"
 
 static bool drawing;  // a script has taken the screen over from the console
 
@@ -156,6 +157,27 @@ static mp_obj_t conjure_files(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(conjure_files_obj, conjure_files);
 
+// exec(name, *args): run a Linux program from the boot volume until it
+// exits, with the console as its terminal. Returns its exit status.
+static mp_obj_t conjure_exec(size_t n_args, const mp_obj_t *args) {
+    const char *argv[32];
+    int argc = n_args < 32 ? (int)n_args : 32;
+    for (int i = 0; i < argc; i++) argv[i] = mp_obj_str_get_str(args[i]);
+    for (unsigned i = 0; i < boot_file_count(); i++) {
+        if (strcmp(boot_file_name(i), argv[0]) != 0) continue;
+        uint64_t size;
+        const void *image = boot_file_data(i, &size);
+        conjure_text_mode();
+        int status = linux_run(argv[0], image, size, argc, argv);
+        input_flush();
+        conjure_ctrl_c_handled();
+        if (status < 0) mp_raise_OSError(-status);
+        return MP_OBJ_NEW_SMALL_INT(status);
+    }
+    mp_raise_OSError(MP_ENOENT);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(conjure_exec_obj, 1, 32, conjure_exec);
+
 // columns(): how many characters fit on a line of the text console.
 static mp_obj_t conjure_columns(void) {
     return MP_OBJ_NEW_SMALL_INT(fbcon_columns());
@@ -211,6 +233,7 @@ static const mp_rom_map_elem_t conjure_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_read), MP_ROM_PTR(&conjure_read_obj)},
     {MP_ROM_QSTR(MP_QSTR_files), MP_ROM_PTR(&conjure_files_obj)},
     {MP_ROM_QSTR(MP_QSTR_columns), MP_ROM_PTR(&conjure_columns_obj)},
+    {MP_ROM_QSTR(MP_QSTR_exec), MP_ROM_PTR(&conjure_exec_obj)},
     {MP_ROM_QSTR(MP_QSTR_ember), MP_ROM_PTR(&conjure_ember_obj)},
     {MP_ROM_QSTR(MP_QSTR_net), MP_ROM_PTR(&conjure_net_obj)},
     {MP_ROM_QSTR(MP_QSTR_KEY_UP), MP_ROM_INT(KEY_UP)},

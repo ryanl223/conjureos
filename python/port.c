@@ -38,6 +38,7 @@ const char conjure_help_text[] =
     "  conjure.scripts()      list the Python scripts on the boot volume\n"
     "  conjure.run('rain')    run one of them\n"
     "  conjure.ember()        play Ember, the built-in game\n"
+    "  conjure.exec('hello')  run a Linux program from the boot volume\n"
     "  conjure.run('claude')  chat with Claude; it can write programs to run here\n"
     "  help(conjure)          what the conjure module offers\n"
     "  help('modules')        everything that can be imported\n"
@@ -114,15 +115,26 @@ void mp_hal_get_random(size_t n, uint8_t *buf) {
 
 // ---- keeping the machine alive while Python runs ----
 
+static bool ctrl_c_was_down;
+
+static bool ctrl_c_down(void) {
+    return (input_key_down(KEY_LCTRL) || input_key_down(KEY_RCTRL)) && input_key_down(KEY_A + 2);
+}
+
+// A Ctrl-C that something else has already acted on (a Linux program it
+// ended, say) should not go on to interrupt Python as well.
+void conjure_ctrl_c_handled(void) {
+    ctrl_c_was_down = ctrl_c_down();
+}
+
 void conjure_poll(void) {
-    static bool was_down;
     poll_devices();
-    bool down = (input_key_down(KEY_LCTRL) || input_key_down(KEY_RCTRL)) && input_key_down(KEY_A + 2);
-    if (down && !was_down && mp_interrupt_char == 3) {
+    bool down = ctrl_c_down();
+    if (down && !ctrl_c_was_down && mp_interrupt_char == 3) {
         input_flush();  // the keystroke itself should not reach the prompt as well
         mp_sched_keyboard_interrupt();
     }
-    was_down = down;
+    ctrl_c_was_down = down;
 }
 
 // Polls, but no more often than every 2 ms.

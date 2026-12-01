@@ -1,6 +1,7 @@
 #include "idt.h"
 #include "io.h"
 #include "lib.h"
+#include "linux/process.h"
 
 struct idt_entry {
     uint16_t offset_lo, selector;
@@ -23,6 +24,13 @@ static const char *const names[32] = {
 };
 
 static _Noreturn void exception(unsigned vec, uint64_t err, struct interrupt_frame *f) {
+    // A fault in a user program, or caused by an address it handed the
+    // kernel, ends that program the way the matching signal would.
+    uint64_t addr = vec == 14 ? read_cr2() : 0;
+    if (linux_owns_fault(vec == 14 ? addr : ~0ULL, f->cs & 3)) {
+        int signal = vec == 0 ? 8 : vec == 6 ? 4 : vec == 3 ? 5 : 11;  // SIGFPE, SIGILL, SIGTRAP, else SIGSEGV
+        linux_kill(signal, names[vec] ? names[vec] : "fault", addr, f->rip);
+    }
     kprintf("\nEXCEPTION %u (%s) err=0x%lx\n  rip=0x%016lx rsp=0x%016lx rflags=0x%lx cr2=0x%016lx\n",
             vec, names[vec] ? names[vec] : "?", err, f->rip, f->rsp, f->rflags, read_cr2());
     halt_forever();
@@ -34,7 +42,14 @@ static _Noreturn void exception(unsigned vec, uint64_t err, struct interrupt_fra
     __attribute__((interrupt)) static void exc##n(struct interrupt_frame *f, uint64_t err) { exception(n, err, f); }
 
 EXC(0) EXC(1) EXC(2) EXC(3) EXC(4) EXC(5) EXC(6) EXC(7) EXC_ERR(8) EXC(9) EXC_ERR(10) EXC_ERR(11)
-EXC_ERR(12) EXC_ERR(13) EXC_ERR(14) EXC(15) EXC(16) EXC_ERR(17) EXC(18) EXC(19) EXC(20) EXC_ERR(21)
+EXC_ERR(12) EXC_ERR(13) EXC(15) EXC(16) EXC_ERR(17) EXC(18) EXC(19) EXC(20) EXC_ERR(21)
+
+// Most page faults in a user program are its first touch of a page it is
+// entitled to; those are satisfied and the program carries on.
+__attribute__((interrupt)) static void exc14(struct interrupt_frame *f, uint64_t err) {
+    if (linux_page_fault(read_cr2(), err)) return;
+    exception(14, err, f);
+}
 
 static void set_gate(unsigned vec, void *handler, uint16_t cs) {
     uint64_t addr = (uint64_t)handler;

@@ -127,6 +127,10 @@ unsigned fbcon_columns(void) {
     return fb ? cols : 80;
 }
 
+unsigned fbcon_rows(void) {
+    return fb ? rows : 25;
+}
+
 void fbcon_putc(char c) {
     if (!fb) return;
     draw_cursor(false);
