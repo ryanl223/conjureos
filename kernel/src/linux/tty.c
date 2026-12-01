@@ -17,6 +17,8 @@
 #define ISIG   0x1
 #define ICANON 0x2
 #define ECHO   0x8
+#define OPOST  0x1
+#define ONLCR  0x4
 
 enum { VINTR, VQUIT, VERASE, VKILL, VEOF, VTIME, VMIN };  // indexes into cc
 
@@ -40,6 +42,8 @@ static unsigned lines;         // complete lines in the queue (cooked mode)
 static char edit[1024];        // the line being typed (cooked mode)
 static unsigned edit_len;
 
+static void terminal_answer(const char *text, size_t len);
+
 void tty_reset(int pgid) {
     tio = (struct termios){
         .iflag = ICRNL, .oflag = 0x5, .cflag = 0xbf, .lflag = 0x8a3b,
@@ -48,6 +52,7 @@ void tty_reset(int pgid) {
     };
     foreground = pgid;
     q_head = q_len = lines = edit_len = 0;
+    fbcon_set_reply(pgid ? terminal_answer : NULL);
 }
 
 static void push(char c) {
@@ -118,6 +123,12 @@ void tty_poll(void) {
     for (int c; (c = console_trygetc()) >= 0;) input(c);
 }
 
+// Is a program reading keys as they come, as full-screen programs do?
+// Kernel messages then go to the serial port only, not over its display.
+bool tty_raw(void) {
+    return foreground && !(tio.lflag & ICANON);
+}
+
 bool tty_readable(void) {
     return (tio.lflag & ICANON) ? lines > 0 : q_len > 0;
 }
@@ -146,8 +157,27 @@ int64_t tty_read(void *buf, uint64_t len) {
 }
 
 int64_t tty_write(const void *buf, uint64_t len) {
-    for (uint64_t i = 0; i < len; i++) kputc(((const char *)buf)[i]);
+    // Unless the program has turned output processing off, a newline is
+    // sent to the terminal as carriage return and line feed.
+    const char *text = buf;
+    bool add_return = (tio.oflag & OPOST) && (tio.oflag & ONLCR);
+    uint64_t start = 0;
+    for (uint64_t i = 0; add_return && i < len; i++) {
+        if (text[i] != '\n') continue;
+        kwrite(text + start, i - start);
+        kwrite("\r\n", 2);
+        start = i + 1;
+    }
+    kwrite(text + start, len - start);
     return (int64_t)len;
+}
+
+// What the terminal says back when a program asks it something (the cursor
+// position, its colours) arrives as if typed. Only a program reading keys
+// as they come can be the one asking.
+static void terminal_answer(const char *text, size_t len) {
+    if (tio.lflag & ICANON) return;
+    for (size_t i = 0; i < len; i++) push(text[i]);
 }
 
 int64_t tty_ioctl(uint64_t request, uint64_t arg) {
@@ -168,7 +198,7 @@ int64_t tty_ioctl(uint64_t request, uint64_t arg) {
     }
     case 0x5413: {  // TIOCGWINSZ
         if (!process_range_ok(current, arg, 8, true)) return -EFAULT;
-        uint16_t size[4] = {(uint16_t)fbcon_rows(), (uint16_t)fbcon_columns(), 0, 0};
+        uint16_t size[4] = {(uint16_t)fbcon_rows(), (uint16_t)fbcon_columns(), (uint16_t)fbcon_width(), (uint16_t)fbcon_height()};
         memcpy((void *)arg, size, sizeof size);
         return 0;
     }
@@ -198,7 +228,7 @@ int64_t tty_ioctl(uint64_t request, uint64_t arg) {
         if (seen[i] == request) break;
         if (!seen[i]) {
             seen[i] = request;
-            kprintf("linux: %s: terminal request 0x%lx is not implemented\n", current->name, request);
+            linux_note("linux: %s: terminal request 0x%lx is not implemented\n", current->name, request);
             break;
         }
     }

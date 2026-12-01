@@ -398,7 +398,13 @@ static int64_t read_at(open_file_t *f, uint64_t buf, uint64_t len, uint64_t *pos
     if (f->ops) return or_wait(f, f->ops->read ? f->ops->read(f, (void *)buf, len) : -EINVAL);
     if (f->pipe) return pipe_read(f, (uint8_t *)buf, len);
     if (inode_is(f->inode, S_IFDIR)) return -EISDIR;
-    if (inode_is(f->inode, S_IFCHR)) return device_read(f->inode, (void *)buf, len);
+    if (inode_is(f->inode, S_IFCHR)) {
+        if (f->inode->dev == DEV_TTY && (f->flags & O_NONBLOCK)) {  // a read that must not wait for typing
+            tty_poll();
+            if (!tty_readable()) return -EAGAIN;
+        }
+        return device_read(f->inode, (void *)buf, len);
+    }
     int64_t n = vfs_read(f->inode, *pos, (void *)buf, len);
     if (n > 0) *pos += (uint64_t)n;
     return n;

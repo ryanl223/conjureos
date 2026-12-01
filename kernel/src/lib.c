@@ -44,6 +44,11 @@ void kputc(char c) {
     fbcon_putc(c);
 }
 
+void kwrite(const char *data, size_t len) {
+    for (size_t i = 0; i < len; i++) serial_putc(data[i]);
+    fbcon_write(data, len);
+}
+
 // Formatting is shared by the log and by ksnprintf: characters go to a sink.
 typedef void (*put_fn)(char c, void *ctx);
 
@@ -104,15 +109,20 @@ static void put_strbuf(char c, void *ctx) {
     if (b->next < b->last) *b->next++ = c;
 }
 
-int ksnprintf(char *buf, size_t size, const char *fmt, ...) {
+int kvsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
     if (!size) return 0;
     struct strbuf b = {buf, buf + size - 1};
-    va_list ap;
-    va_start(ap, fmt);
     vformat(put_strbuf, &b, fmt, ap);
-    va_end(ap);
     *b.next = '\0';
     return (int)(b.next - buf);
+}
+
+int ksnprintf(char *buf, size_t size, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = kvsnprintf(buf, size, fmt, ap);
+    va_end(ap);
+    return n;
 }
 
 void halt_forever(void) {

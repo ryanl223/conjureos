@@ -49,6 +49,7 @@ enum {
     SYS_epoll_ctl = 233, SYS_epoll_pwait = 281, SYS_timerfd_create = 283, SYS_eventfd = 284,
     SYS_timerfd_settime = 286, SYS_timerfd_gettime = 287, SYS_eventfd2 = 290, SYS_epoll_create1 = 291,
     SYS_close_range = 436, SYS_epoll_pwait2 = 441, SYS_capget = 125, SYS_membarrier = 324, SYS_mlock = 149,
+    SYS_inotify_init = 253, SYS_inotify_add_watch = 254, SYS_inotify_rm_watch = 255, SYS_inotify_init1 = 294,
     SYS_fadvise64 = 221, SYS_copy_file_range = 326,
     SYS_preadv = 295, SYS_pwritev = 296, SYS_preadv2 = 327, SYS_pwritev2 = 328,
     SYS_socket = 41, SYS_connect = 42, SYS_accept = 43, SYS_sendto = 44, SYS_recvfrom = 45, SYS_sendmsg = 46,
@@ -131,13 +132,29 @@ static void unimplemented(const struct user_regs *r) {
         if (seen[r->rax / 64] & (1ULL << (r->rax % 64))) return;
         seen[r->rax / 64] |= 1ULL << (r->rax % 64);
     }
-    kprintf("linux: %s: system call %lu is not implemented (arguments 0x%lx, 0x%lx, 0x%lx)\n", current->name,
-            r->rax, r->rdi, r->rsi, r->rdx);
+    linux_note("linux: %s: system call %lu is not implemented (arguments 0x%lx, 0x%lx, 0x%lx)\n", current->name, r->rax, r->rdi,
+               r->rsi, r->rdx);
 }
 
 _Noreturn void user_leave(int status);  // arch/usermode.S
 
 bool linux_trace;
+
+void linux_note(const char *fmt, ...) {
+    char text[256];
+    __builtin_va_list ap;
+    __builtin_va_start(ap, fmt);
+    int n = kvsnprintf(text, sizeof text, fmt, ap);
+    __builtin_va_end(ap);
+    if (!tty_raw()) {
+        kprintf("%s", text);
+        return;
+    }
+    for (int i = 0; i < n && text[i]; i++) {
+        if (text[i] == '\n') serial_putc('\r');
+        serial_putc(text[i]);
+    }
+}
 
 // One line per call on the serial port only: who, which call, its first
 // four arguments and what it returned.
@@ -321,6 +338,10 @@ void syscall_dispatch(struct user_regs *r) {
         if (d && !user_ok(d, 16)) { ret = -EFAULT; break; }
         ret = event_epoll_wait(a, b, (int)c, d ? user_time(d, 1000, 1) : -1);
         break;
+    case SYS_inotify_init: ret = event_inotify(0); break;
+    case SYS_inotify_init1: ret = event_inotify((int)a); break;
+    case SYS_inotify_add_watch: ret = 1; break;  // watching is accepted; see event_inotify
+    case SYS_inotify_rm_watch: ret = 0; break;
     case SYS_eventfd: ret = event_eventfd(a, 0); break;
     case SYS_eventfd2: ret = event_eventfd(a, (int)b); break;
     case SYS_timerfd_create: ret = event_timerfd_create((int)a, (int)b); break;

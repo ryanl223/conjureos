@@ -6,11 +6,13 @@ with two goals: play native games and vibe code on it, on real hardware.
 It boots straight into a Python prompt. Games can be written in C or in
 Python, and with a network connection Claude can write them for you from
 inside the OS. It also runs unmodified Linux programs, among them a shell,
-CPython and Node.js, with the aim of running Claude Code itself.
+CPython and Node.js, with the aim of running Claude Code itself, which now
+starts and shows its first-run screens.
 
 ![The Python prompt on ConjureOS](docs/prompt.png)
 ![Ember, the first game, running on ConjureOS](docs/ember.png)
 ![A Linux shell running on ConjureOS](docs/shell.png)
+![Claude Code's first-run screen on ConjureOS](docs/claude-code.png)
 
 ## Status
 
@@ -24,6 +26,11 @@ What works today:
 - Kernel log on the screen and on the serial port, CPU exception reports,
   timing from the TSC, the date from the battery-backed clock, a page
   allocator and PCI device discovery.
+- A console that is a terminal emulator in its own right: UTF-8 text with
+  glyphs for all of Unicode's first two planes (GNU Unifont), 24-bit
+  colour, bold, dim, underline and inverse, scrolling regions, the
+  alternate screen, and the questions programs ask a terminal (cursor
+  position, colours). It presents itself as `xterm-256color`.
 - USB: its own xHCI host controller driver, hub support and a keyboard
   driver. There is no PS/2 code at all; the target machine has no PS/2 port.
 - Graphics: a 640x400 canvas scaled up to whatever framebuffer the firmware
@@ -55,6 +62,10 @@ What works today:
 - Node.js 22 runs when added to the root filesystem image: its prompt,
   the file system, child processes, worker threads, and HTTP servers and
   clients.
+- Claude Code (a 400 MB program built on the Bun runtime) starts when
+  added to the image: `--version`, `--help`, and the interactive first-run
+  screens, with colour, the keyboard and its connectivity check working.
+  Signing in and holding a session have not been tried yet.
 - Dynamic linking: programs that use shared libraries are started through
   the real Linux dynamic linker, with the libraries coming from a root
   filesystem image made from the build machine's files. Files are mapped
@@ -86,7 +97,8 @@ Known gaps:
   an error. Linux programs run only while `conjure.exec` is waiting: when
   the program it started exits, any others left behind are ended too.
 - No sound and no storage: the filesystem lives in memory, so anything
-  written to it is gone at power-off.
+  written to it is gone at power-off. That includes a sign-in to Claude
+  Code, which would have to be repeated at every boot.
 - The only network card supported is the emulated one. There is no driver yet
   for the Realtek and Wi-Fi hardware on the target board, so on real hardware
   there would be no network.
@@ -107,7 +119,7 @@ make run
 ```
 
 `make run` builds the kernel, downloads pinned releases of Limine,
-MicroPython, lwIP and Mbed TLS (each checked against a SHA-256), packs
+MicroPython, lwIP, Mbed TLS and GNU Unifont (each checked against a SHA-256), packs
 everything into a disk image and boots it in QEMU with a USB keyboard, a
 network card and 2 GB of memory. It needs KVM. The firmware paths in the `Makefile`
 (`OVMF_CODE`, `OVMF_VARS`) are the Debian ones; override them elsewhere.
@@ -224,6 +236,20 @@ make run ROOT_PROGRAMS=/usr/bin/node ROOT_TREES=/usr/share/nodejs
 >>> conjure.exec('node', '-e', 'fetch("https://example.org").then(r => console.log(r.status))')
 ```
 
+Claude Code is a single file, wherever its installer put it:
+
+```
+make run ROOT_MAPS="$(readlink -f "$(command -v claude)")=/usr/bin/claude" QEMU_EXTRA="-m 6144"
+```
+
+```python
+>>> conjure.exec('claude', '--version')
+>>> conjure.exec('claude')
+```
+
+Only the program is copied; settings and sign-in from the build machine
+are not.
+
 The image is loaded into memory whole at boot, so it counts against the
 machine's memory.
 A system call that is not implemented yet is reported on the console the first
@@ -275,6 +301,7 @@ are there for anything lower-level.
 | `libc/` | The small C library ported code is built against |
 | `tools/mkimage.py` | Packs the boot files into a FAT32 disk image |
 | `tools/mkroot.py` | Packs programs and libraries from the build machine into the root filesystem image |
+| `tools/mkfont.py` | Converts GNU Unifont into the console's font file |
 | `third_party/limine/` | The Limine boot protocol header |
 
 ## Roadmap
@@ -290,8 +317,9 @@ ConjureOS itself:
 4. ~~Dynamic linking, threads, event polling and sockets. The milestones are
    Python, then Node or Bun.~~ Done: CPython and Node.js run.
 5. A fuller terminal (colour, cursor movement, a Unicode font) and storage
-   that survives a reboot.
-6. Claude Code.
+   that survives a reboot. The terminal is done; storage is next.
+6. Claude Code. It starts and its first-run screens work; signing in and a
+   real session come next, and want storage so that the sign-in lasts.
 
 Alongside it:
 
@@ -305,8 +333,9 @@ MIT; see [LICENSE](LICENSE).
 Third-party pieces: `third_party/limine/limine.h` is from the Limine
 protocol project (0BSD). The following are downloaded at build time and are
 not part of this repository: the Limine bootloader (BSD-2-Clause), MicroPython
-(MIT, including a maths library derived from musl), lwIP (BSD-3-Clause) and
-Mbed TLS (Apache-2.0 or GPL-2.0-or-later). The list of certificate authorities
+(MIT, including a maths library derived from musl), lwIP (BSD-3-Clause),
+Mbed TLS (Apache-2.0 or GPL-2.0-or-later) and GNU Unifont (GPL-2.0-or-later
+with the font embedding exception, or the SIL Open Font License 1.1). The list of certificate authorities
 is copied from the build machine, as are busybox and the programs and
 libraries in the root filesystem image. The console font is the 8x16 "Fixed" font
 from X11, which is in the public domain.

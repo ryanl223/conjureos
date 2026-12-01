@@ -709,7 +709,7 @@ void process_sleep(uint64_t until) {
 
 void linux_kill(int signal, const char *what, uint64_t addr, uint64_t rip) {
     if (!in_user) panic("fault while setting up a process: %s at 0x%lx", what, addr);
-    kprintf("linux: %s (%d): %s (address 0x%lx, at 0x%lx)\n", current->name, current->pid, what, addr, rip);
+    linux_note("linux: %s (%d): %s (address 0x%lx, at 0x%lx)\n", current->name, current->pid, what, addr, rip);
     process_exit(signal);
 }
 
@@ -1063,7 +1063,8 @@ void linux_init(void) {
 }
 
 int linux_run(const char *name, int argc, const char *const argv[]) {
-    static const char *const env[] = {"PATH=/bin:/usr/bin", "HOME=/root", "TERM=vt100", "USER=root", "PS1=\\w # "};
+    static const char *const env[] = {"PATH=/bin:/usr/bin", "HOME=/root",   "USER=root",    "PS1=\\w # ",
+                                      "TERM=xterm-256color", "COLORTERM=truecolor", "LANG=C.UTF-8"};
     static char real_path[4096];
     if (processes) return -EBUSY;
     char **args = kzalloc((size_t)(argc + 1) * sizeof(char *));
@@ -1108,6 +1109,7 @@ int linux_run(const char *name, int argc, const char *const argv[]) {
         int wait_status = schedule_until_exit();
         apic_timer_stop();
         console_escape_key(false);
+        tty_reset(0);
         fbcon_reset_modes();
         if ((wait_status & 0x7f) == 2) kputc('\n');  // ended by Ctrl-C: leave the "^C" on a line of its own
         status = (wait_status & 0x7f) ? 128 + (wait_status & 0x7f) : (wait_status >> 8) & 0xff;

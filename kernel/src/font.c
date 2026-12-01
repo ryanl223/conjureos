@@ -1,6 +1,7 @@
 // The 8x16 "Fixed" console font (X11 misc-fixed, public domain), ASCII range
 // only, converted from /usr/share/consolefonts/Lat15-Fixed16.psf.gz.
 #include "font.h"
+#include "lib.h"
 
 const uint8_t font8x16[95][FONT_H] = {
     {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},  // space
@@ -99,3 +100,44 @@ const uint8_t font8x16[95][FONT_H] = {
     {0x00,0x00,0x00,0x30,0x08,0x08,0x10,0x10,0x08,0x04,0x08,0x10,0x10,0x08,0x08,0x30},  // }
     {0x00,0x00,0x00,0x31,0x49,0x46,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},  // ~
 };
+
+// ---- the font file ----
+
+struct font_entry {
+    uint32_t code;  // top bit: 16 pixels wide
+    uint32_t offset;
+};
+
+static const uint8_t *file_data;
+static const struct font_entry *entries;
+static uint32_t nentries;
+
+void font_load(const void *data, uint64_t size) {
+    const uint8_t *bytes = data;
+    uint32_t count;
+    if (size < 16 || memcmp(bytes, "CONJFONT", 8) != 0) return;
+    memcpy(&count, bytes + 8, 4);
+    if (count > (size - 16) / sizeof(struct font_entry)) return;
+    const struct font_entry *table = (const void *)(bytes + 16);
+    // The last glyph must lie inside the file; they are stored in order.
+    if (count && (uint64_t)table[count - 1].offset + (table[count - 1].code >> 31 ? 2 : 1) * FONT_H > size) return;
+    file_data = bytes;
+    entries = table;
+    nentries = count;
+}
+
+const uint8_t *font_glyph(uint32_t ch, bool *wide) {
+    *wide = false;
+    if (ch >= 32 && ch < 127) return font8x16[ch - 32];
+    uint32_t low = 0, high = nentries;
+    while (low < high) {
+        uint32_t mid = (low + high) / 2, code = entries[mid].code & 0x7fffffff;
+        if (code < ch) low = mid + 1;
+        else if (code > ch) high = mid;
+        else {
+            *wide = entries[mid].code >> 31;
+            return file_data + entries[mid].offset;
+        }
+    }
+    return NULL;
+}

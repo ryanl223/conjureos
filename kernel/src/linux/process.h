@@ -184,6 +184,7 @@ int64_t event_epoll_create(int flags);
 int64_t event_epoll_ctl(uint64_t epfd, int op, uint64_t fd, uint64_t event);
 int64_t event_epoll_wait(uint64_t epfd, uint64_t events, int64_t max, int64_t timeout_us);
 int64_t event_eventfd(uint64_t initial, int flags);
+int64_t event_inotify(int flags);
 int64_t event_timerfd_create(int clock, int flags);
 int64_t event_timerfd_settime(uint64_t fd, int flags, uint64_t new_value, uint64_t old_value);
 int64_t event_timerfd_gettime(uint64_t fd, uint64_t value);
@@ -213,6 +214,10 @@ inode_t *proc_snapshot(int which);
 void tty_reset(int pgid);
 void tty_poll(void);  // moves typed keys into the terminal's input
 bool tty_readable(void);
+bool tty_raw(void);
+// A note for whoever is debugging: on the screen, unless a full-screen
+// program has it, and always on the serial port.
+void linux_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int64_t tty_read(void *buf, uint64_t len);
 int64_t tty_write(const void *buf, uint64_t len);
 int64_t tty_ioctl(uint64_t request, uint64_t arg);

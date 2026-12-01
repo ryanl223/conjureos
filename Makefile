@@ -31,6 +31,12 @@ MBEDTLS_COMMIT := 0bebf8b8c7f07abe3571ded48a11aa907a1ffb20
 MBEDTLS_SHA256 := 61ac65f6362f898677b2a4cf2a769b41e4aee0985cb45f046d3b719388e5be59
 MBEDTLS_URL    := https://github.com/Mbed-TLS/mbedtls/archive/$(MBEDTLS_COMMIT).tar.gz
 
+# GNU Unifont: a glyph for every character, for the console (which keeps
+# its own font for ASCII).
+UNIFONT_VERSION := 18.0.02
+UNIFONT_SHA256  := cc1e389bb3a473f7b0edca4356e5b04db5d96a997140898e35d88a49c5a4f476
+UNIFONT_URL     := https://ftp.gnu.org/gnu/unifont/unifont-$(UNIFONT_VERSION)/unifont_all-$(UNIFONT_VERSION).hex.gz
+
 CC     := gcc
 QEMU   := qemu-system-x86_64
 BUILD  := build
@@ -111,9 +117,14 @@ ROOT_ARGS     := $(foreach p,$(DYN_PROGS),--map $(BUILD)/user/$(p)=/usr/bin/$(p)
     $(if $(PYTHON_STDLIB),--tree $(PYTHON_STDLIB)) $(foreach t,$(ROOT_TREES),--tree $(t)) \
     $(foreach t,test idlelib tkinter turtledemo ensurepip pydoc_data,--exclude '$(PYTHON_STDLIB)/$(t)') \
     --exclude '*/config-3*' --exclude '*/_tkinter*' \
-    $(foreach t,v/vt100 l/linux x/xterm,--file /usr/share/terminfo/$(t) --file /lib/terminfo/$(t))
+    $(foreach t,v/vt100 l/linux x/xterm x/xterm-256color,--file /usr/share/terminfo/$(t) --file /lib/terminfo/$(t))
 ESP_SCRIPTS += $(ROOT_IMAGE)
 BOOT_FILES  += root.img
+
+# The console's font for everything beyond ASCII.
+UNIFONT     := $(BUILD)/deps/unifont_all-$(UNIFONT_VERSION).hex.gz
+ESP_SCRIPTS += $(ESP)/boot/font.bin
+BOOT_FILES  += font.bin
 
 # The Claude client reads an Anthropic API key from the boot volume. It is
 # taken from the ANTHROPIC_API_KEY environment variable, or else from
@@ -171,6 +182,16 @@ $(BUILD)/root.args: FORCE
 $(ROOT_IMAGE): tools/mkroot.py Makefile $(BUILD)/root.args $(addprefix $(BUILD)/user/,$(DYN_PROGS))
 	@mkdir -p $(dir $@)
 	python3 tools/mkroot.py $@ $(ROOT_ARGS)
+
+$(UNIFONT):
+	@mkdir -p $(dir $@)
+	curl -fsSL -o $@.part $(UNIFONT_URL)
+	echo "$(UNIFONT_SHA256)  $@.part" | sha256sum -c -
+	mv $@.part $@
+
+$(ESP)/boot/font.bin: $(UNIFONT) tools/mkfont.py
+	@mkdir -p $(dir $@)
+	python3 tools/mkfont.py $< $@
 
 $(ESP)/boot/bin/%: $(BUILD)/user/%
 	@mkdir -p $(dir $@)

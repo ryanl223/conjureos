@@ -233,6 +233,31 @@ int64_t event_eventfd(uint64_t initial, int flags) {
     return fd;
 }
 
+// ---- inotify ----
+
+// Watching files for changes is not implemented, but programs that ask for
+// it mostly do so to be helpful (reloading a settings file, say) and carry
+// on better with a watcher that never reports anything than with an error.
+static int64_t nothing_to_read(open_file_t *f, void *buf, uint64_t len) {
+    (void)f, (void)buf, (void)len;
+    return -EAGAIN;
+}
+
+static int never_ready(open_file_t *f) {
+    (void)f;
+    return 0;
+}
+
+static void nothing_to_free(open_file_t *f) {
+    (void)f;
+}
+
+static const file_ops_t inotify_ops = {.read = nothing_to_read, .poll = never_ready, .close = nothing_to_free};
+
+int64_t event_inotify(int flags) {
+    return fs_install(&inotify_ops, NULL, 0600, flags & (O_CLOEXEC | O_NONBLOCK));
+}
+
 // ---- timerfd ----
 
 struct timer {
