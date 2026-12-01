@@ -2,6 +2,7 @@
 #include "arch/apic.h"
 #include "arch/gdt.h"
 #include "console.h"
+#include "fbcon.h"
 #include "cpu.h"
 #include "heap.h"
 #include "io.h"
@@ -16,6 +17,7 @@
 #define STACK_SIZE  (8ULL << 20)
 #define MMAP_BASE   0x0000100000000000ULL  // mappings are handed out upwards from here
 #define PIE_BASE    0x0000555555554000ULL  // where position-independent executables go
+#define LINKER_BASE 0x00007f0000000000ULL  // where the dynamic linker goes
 
 #define PROT_READ  1
 #define PROT_WRITE 2
@@ -55,17 +57,45 @@ static uint64_t page_down(uint64_t v) { return v & ~(PAGE_SIZE - 1); }
 static uint64_t page_up(uint64_t v) { return (v + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1); }
 
 static uint64_t pte_flags(int prot) {
+    // A mapping with no access keeps its pages, out of the program's reach.
+    if (!(prot & (PROT_READ | PROT_WRITE | PROT_EXEC))) return VM_PRESENT | VM_NOEXEC;
     return VM_PRESENT | VM_USER | ((prot & PROT_WRITE) ? VM_WRITE : 0) | ((prot & PROT_EXEC) ? 0 : VM_NOEXEC);
 }
 
-static int vma_find(uint64_t addr) {
-    for (int i = 0; i < current->nvmas; i++)
-        if (addr >= current->vmas[i].start && addr < current->vmas[i].end) return i;
+// The mapping an address is in, or -1.
+static int vma_find_in(const process_t *p, uint64_t addr) {
+    int low = 0, high = p->nvmas - 1;
+    while (low <= high) {
+        int mid = (low + high) / 2;
+        if (addr < p->vmas[mid].start) high = mid - 1;
+        else if (addr >= p->vmas[mid].end) low = mid + 1;
+        else return mid;
+    }
     return -1;
 }
 
+static int vma_find(uint64_t addr) {
+    return vma_find_in(current, addr);
+}
+
+// Where a mapping starting at addr belongs in the list.
+static int vma_position(uint64_t addr) {
+    int low = 0, high = current->nvmas;
+    while (low < high) {
+        int mid = (low + high) / 2;
+        if (current->vmas[mid].start < addr) low = mid + 1;
+        else high = mid;
+    }
+    return low;
+}
+
 static bool vma_insert(int at, vma_t v) {
-    if (current->nvmas == MAX_VMAS) return false;
+    if (current->nvmas == current->vma_capacity) {
+        int capacity = current->vma_capacity ? current->vma_capacity * 2 : 64;
+        if (capacity > MAX_VMAS) return false;
+        current->vmas = krealloc(current->vmas, (size_t)capacity * sizeof(vma_t));
+        current->vma_capacity = capacity;
+    }
     memmove(&current->vmas[at + 1], &current->vmas[at], (size_t)(current->nvmas - at) * sizeof(vma_t));
     current->vmas[at] = v;
     current->nvmas++;
@@ -73,8 +103,15 @@ static bool vma_insert(int at, vma_t v) {
 }
 
 static void vma_delete(int at) {
+    if (current->vmas[at].file) vfs_release(current->vmas[at].file);
     memmove(&current->vmas[at], &current->vmas[at + 1], (size_t)(current->nvmas - at - 1) * sizeof(vma_t));
     current->nvmas--;
+}
+
+// Lets go of the files a list of mappings refers to.
+static void vmas_release(vma_t *vmas, int count) {
+    for (int i = 0; i < count; i++)
+        if (vmas[i].file) vfs_release(vmas[i].file);
 }
 
 // If addr falls inside a mapping, cuts that mapping in two there, so that
@@ -82,65 +119,72 @@ static void vma_delete(int at) {
 static bool vma_split(uint64_t addr) {
     int i = vma_find(addr);
     if (i < 0 || current->vmas[i].start == addr) return true;
-    vma_t upper = {addr, current->vmas[i].end, current->vmas[i].prot};
+    vma_t upper = current->vmas[i];
+    uint64_t cut = addr - upper.start;
+    upper.start = addr;
+    if (upper.file) {
+        upper.offset += cut;
+        upper.file_len = upper.file_len > cut ? upper.file_len - cut : 0;
+    }
+    if (!vma_insert(i + 1, upper)) return false;
+    if (upper.file) vfs_hold(upper.file);
     current->vmas[i].end = addr;
-    return vma_insert(i + 1, upper);
+    if (current->vmas[i].file_len > cut) current->vmas[i].file_len = cut;
+    return true;
 }
 
 static void release_pages(uint64_t start, uint64_t end) {
-    for (uint64_t a = start; a < end; a += PAGE_SIZE) {
-        uint64_t phys = vm_unmap(current->pml4, a);
+    uint64_t space = current->pml4;
+    for (uint64_t a = vm_next_present(space, start, end); a < end; a = vm_next_present(space, a + PAGE_SIZE, end)) {
+        uint64_t phys = vm_unmap(space, a);
         if (phys) pmm_free(phys);
     }
 }
 
 static bool vma_remove(uint64_t start, uint64_t end) {
     if (!vma_split(start) || !vma_split(end)) return false;
-    for (int i = 0; i < current->nvmas;) {
-        if (current->vmas[i].start >= start && current->vmas[i].end <= end) {
-            release_pages(current->vmas[i].start, current->vmas[i].end);
-            vma_delete(i);
-        } else {
-            i++;
-        }
+    int i = vma_position(start);
+    while (i < current->nvmas && current->vmas[i].end <= end) {
+        release_pages(current->vmas[i].start, current->vmas[i].end);
+        vma_delete(i);
     }
     return true;
 }
 
 static bool vma_overlaps(uint64_t start, uint64_t end) {
-    for (int i = 0; i < current->nvmas; i++)
-        if (current->vmas[i].start < end && current->vmas[i].end > start) return true;
-    return false;
+    int i = vma_position(start);
+    if (i > 0 && current->vmas[i - 1].end > start) return true;
+    return i < current->nvmas && current->vmas[i].start < end;
 }
 
-// Adds a mapping, replacing whatever was in that range.
-static bool vma_add(uint64_t start, uint64_t end, int prot) {
+// Adds a mapping, replacing whatever was in that range. With a file, the
+// first file_len bytes are that file's contents from offset on.
+static bool vma_map(uint64_t start, uint64_t end, int prot, inode_t *file, uint64_t offset, uint64_t file_len) {
     if (!vma_remove(start, end)) return false;
-    int at = 0;
-    while (at < current->nvmas && current->vmas[at].start < start) at++;
+    int at = vma_position(start);
     // Grow a neighbour instead where possible; heaps grow a page at a time.
-    if (at > 0 && current->vmas[at - 1].end == start && current->vmas[at - 1].prot == prot) {
+    if (!file && at > 0 && current->vmas[at - 1].end == start && current->vmas[at - 1].prot == prot && !current->vmas[at - 1].file) {
         current->vmas[at - 1].end = end;
         return true;
     }
-    return vma_insert(at, (vma_t){start, end, prot});
+    if (!vma_insert(at, (vma_t){start, end, prot, file, offset, file_len})) return false;
+    if (file) vfs_hold(file);
+    return true;
+}
+
+static bool vma_add(uint64_t start, uint64_t end, int prot) {
+    return vma_map(start, end, prot, NULL, 0, 0);
 }
 
 static bool vma_protect(uint64_t start, uint64_t end, int prot) {
     if (!vma_split(start) || !vma_split(end)) return false;
-    for (int i = 0; i < current->nvmas; i++) {
+    uint64_t space = current->pml4;
+    for (int i = vma_position(start); i < current->nvmas && current->vmas[i].end <= end; i++) {
         vma_t *v = &current->vmas[i];
-        if (v->start < start || v->end > end) continue;
         v->prot = prot;
         // Pages already present keep their memory but get the new permissions.
-        for (uint64_t a = v->start; a < v->end; a += PAGE_SIZE) {
-            if (!(prot & (PROT_READ | PROT_WRITE | PROT_EXEC))) {
-                uint64_t phys = vm_unmap(current->pml4, a);
-                if (phys) pmm_free(phys);
-            } else {
-                vm_reprotect(current->pml4, a, pte_flags(prot));
-            }
-        }
+        for (uint64_t a = vm_next_present(space, v->start, v->end); a < v->end; a = vm_next_present(space, a + PAGE_SIZE, v->end))
+            vm_reprotect(space, a, pte_flags(prot));
     }
     return true;
 }
@@ -150,10 +194,20 @@ bool linux_page_fault(uint64_t addr, uint64_t error) {
     if (error & 1) return false;  // the page is there: this is a permission violation
     int i = vma_find(addr);
     if (i < 0) return false;
-    int prot = current->vmas[i].prot;
-    if (!(prot & (PROT_READ | PROT_WRITE | PROT_EXEC))) return false;
-    if ((error & 2) && !(prot & PROT_WRITE)) return false;
-    vm_map(current->pml4, page_down(addr), pmm_alloc(), pte_flags(prot));
+    const vma_t *v = &current->vmas[i];
+    if (!(v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC))) return false;
+    if ((error & 2) && !(v->prot & PROT_WRITE)) return false;
+    uint64_t page = page_down(addr), phys = pmm_alloc(), within = page - v->start;
+    if (v->file && within < v->file_len) {
+        // The part of the file this page shows; whatever the file does not
+        // reach stays zero.
+        uint64_t n = v->file_len - within < PAGE_SIZE ? v->file_len - within : PAGE_SIZE, pos = v->offset + within;
+        if (pos < v->file->size) {
+            if (n > v->file->size - pos) n = v->file->size - pos;
+            memcpy(phys_to_virt(phys), v->file->data + pos, n);
+        }
+    }
+    vm_map(current->pml4, page, phys, pte_flags(v->prot));
     return true;
 }
 
@@ -165,17 +219,13 @@ bool linux_owns_fault(uint64_t addr, bool from_user) {
 // For the places where the kernel must not find out by faulting.
 bool process_range_ok(const process_t *p, uint64_t start, uint64_t len, bool write) {
     if (start >= USER_TOP || len > USER_TOP - start) return false;
-    for (uint64_t a = page_down(start); a < start + len;) {
-        const vma_t *v = NULL;
-        for (int i = 0; i < p->nvmas; i++)
-            if (a >= p->vmas[i].start && a < p->vmas[i].end) v = &p->vmas[i];
-        if (!v || !(v->prot & PROT_READ) || (write && !(v->prot & PROT_WRITE))) return false;
-        a = v->end;
+    for (uint64_t a = start; a < start + len;) {
+        int i = vma_find_in(p, a);
+        if (i < 0 || !(p->vmas[i].prot & PROT_READ) || (write && !(p->vmas[i].prot & PROT_WRITE))) return false;
+        a = p->vmas[i].end;
     }
     return true;
 }
-
-// ---- memory system calls ----
 
 int64_t linux_mmap(uint64_t addr, uint64_t len, int prot, int flags, int64_t fd, uint64_t offset) {
     if (!len || len > USER_TOP) return -EINVAL;
@@ -198,15 +248,10 @@ int64_t linux_mmap(uint64_t addr, uint64_t len, int prot, int flags, int64_t fd,
     }
     if (!file) return vma_add(addr, addr + len, prot) ? (int64_t)addr : -ENOMEM;
 
-    // A file mapping gets its own copy of that part of the file, made now.
-    // Changes are therefore never written back, even for a shared mapping.
-    if (!vma_add(addr, addr + len, PROT_READ | PROT_WRITE)) return -ENOMEM;
-    if (offset < file->size) {
-        uint64_t n = file->size - offset < len ? file->size - offset : len;
-        memcpy((void *)addr, file->data + offset, n);
-    }
-    if (prot != (PROT_READ | PROT_WRITE)) vma_protect(addr, addr + len, prot);
-    return (int64_t)addr;
+    // A file mapping shows a private copy of the file, made page by page as
+    // it is touched. Changes are therefore never written back, even for a
+    // shared mapping.
+    return vma_map(addr, addr + len, prot, file, offset, len) ? (int64_t)addr : -ENOMEM;
 }
 
 int64_t linux_munmap(uint64_t addr, uint64_t len) {
@@ -221,6 +266,7 @@ int64_t linux_mremap(uint64_t old, uint64_t old_len, uint64_t new_len, int flags
     new_len = page_up(new_len);
     int i = vma_find(old);
     if (i < 0 || current->vmas[i].end < old + old_len) return -EFAULT;
+    if (current->vmas[i].file) return -EINVAL;  // only anonymous memory can be resized
     int prot = current->vmas[i].prot;
     if (new_len <= old_len) {
         if (new_len < old_len && !vma_remove(old + new_len, old + old_len)) return -ENOMEM;
@@ -287,69 +333,81 @@ static int segment_prot(uint32_t flags) {
     return ((flags & 4) ? PROT_READ : 0) | ((flags & 2) ? PROT_WRITE : 0) | ((flags & 1) ? PROT_EXEC : 0);
 }
 
-// Maps the executable into the (already active) address space. On success
-// fills in where it starts and where its program headers ended up.
-static int load_elf(const uint8_t *image, uint64_t size, uint64_t *entry, uint64_t *phdr, uint64_t *phnum) {
+struct image {
+    uint64_t base, entry, phdr, phnum, top;
+    const char *interpreter;  // the dynamic linker it asks for, if any
+};
+
+// Maps an ELF file into the (already active) address space: an executable,
+// or the dynamic linker. Nothing is read yet; pages come in from the file as
+// they are touched. Position-independent files go at dyn_base.
+static int map_image(inode_t *file, uint64_t dyn_base, struct image *out) {
+    const uint8_t *image = file->data;
+    uint64_t size = file->size;
     const struct elf_header *h = (const void *)image;
     if (size < sizeof *h || memcmp(h->ident, "\x7f" "ELF", 4) != 0 || h->ident[4] != 2 || h->machine != 62) return -ENOEXEC;
     if (h->type != ET_EXEC && h->type != ET_DYN) return -ENOEXEC;
     if (h->phentsize != sizeof(struct elf_segment) || h->phoff > size || h->phnum > (size - h->phoff) / sizeof(struct elf_segment))
         return -ENOEXEC;
     const struct elf_segment *seg = (const void *)(image + h->phoff);
-    uint64_t base = h->type == ET_DYN ? PIE_BASE : 0;
+    uint64_t base = h->type == ET_DYN ? dyn_base : 0;
+    memset(out, 0, sizeof *out);
 
     for (int i = 0; i < h->phnum; i++) {
+        if (seg[i].offset > size || seg[i].filesz > size - seg[i].offset) return -ENOEXEC;
         if (seg[i].type == PT_INTERP) {
-            kprintf("linux: %s is dynamically linked, which is not supported yet\n", current->name);
-            return -ENOEXEC;
+            if (!seg[i].filesz || image[seg[i].offset + seg[i].filesz - 1] != '\0') return -ENOEXEC;
+            out->interpreter = (const char *)image + seg[i].offset;
         }
         if (seg[i].type != PT_LOAD) continue;
-        if (seg[i].offset > size || seg[i].filesz > size - seg[i].offset || seg[i].filesz > seg[i].memsz) return -ENOEXEC;
         uint64_t start = base + seg[i].vaddr, end = start + seg[i].memsz;
-        if (end < start || end > MMAP_BASE) return -ENOEXEC;
+        if (seg[i].filesz > seg[i].memsz || end < start || end > STACK_TOP - STACK_SIZE) return -ENOEXEC;
+        if ((seg[i].offset ^ seg[i].vaddr) & (PAGE_SIZE - 1)) return -ENOEXEC;
     }
 
-    // First everything writable, so that the contents can be copied in...
-    *phdr = 0;
     uint64_t top = 0;
-    for (int i = 0; i < h->phnum; i++) {
-        if (seg[i].type == PT_PHDR) *phdr = base + seg[i].vaddr;
-        if (seg[i].type != PT_LOAD || !seg[i].memsz) continue;
-        uint64_t start = page_down(base + seg[i].vaddr), end = page_up(base + seg[i].vaddr + seg[i].memsz);
-        if (start < top) start = top;  // shares its first page with the segment before
-        if (start < end && !vma_add(start, end, PROT_READ | PROT_WRITE)) return -ENOMEM;
-        memcpy((void *)(base + seg[i].vaddr), image + seg[i].offset, seg[i].filesz);
-        if (!*phdr && h->phoff >= seg[i].offset && h->phoff < seg[i].offset + seg[i].filesz)
-            *phdr = base + seg[i].vaddr + (h->phoff - seg[i].offset);
-        if (end > top) top = end;
-    }
-    // ...then the permissions each segment asks for. A page shared by two
-    // segments gets both sets.
-    uint64_t done = 0;
     int last_prot = 0;
     for (int i = 0; i < h->phnum; i++) {
+        if (seg[i].type == PT_PHDR) out->phdr = base + seg[i].vaddr;
         if (seg[i].type != PT_LOAD || !seg[i].memsz) continue;
-        uint64_t start = page_down(base + seg[i].vaddr), end = page_up(base + seg[i].vaddr + seg[i].memsz);
+        uint64_t vaddr = base + seg[i].vaddr, first = page_down(vaddr);
+        uint64_t start = first, end = page_up(vaddr + seg[i].memsz);
         int prot = segment_prot(seg[i].flags);
-        if (start < done) {
-            vma_protect(start, done, prot | last_prot);
-            start = done;
+        if (start < top) {
+            // It begins in the last page of the segment before. That page
+            // gets both sets of permissions, and this segment's part of it
+            // is put in place now.
+            uint64_t shared_end = top < end ? top : end, data_end = vaddr + seg[i].filesz, mem_end = vaddr + seg[i].memsz;
+            vma_protect(start, shared_end, PROT_READ | PROT_WRITE);
+            memcpy((void *)vaddr, image + seg[i].offset, data_end < shared_end ? seg[i].filesz : shared_end - vaddr);
+            if (data_end < shared_end) memset((void *)data_end, 0, (mem_end < shared_end ? mem_end : shared_end) - data_end);
+            vma_protect(start, shared_end, prot | last_prot);
+            start = shared_end;
         }
-        if (start < end) vma_protect(start, end, prot);
-        done = end;
+        if (start < end) {
+            // The file's bytes run from the start of the segment's first
+            // page to the end of what the file holds for it.
+            uint64_t skipped = start - first, file_bytes = (vaddr - first) + seg[i].filesz;
+            uint64_t file_len = file_bytes > skipped ? file_bytes - skipped : 0;
+            if (!vma_map(start, end, prot, file_len ? file : NULL, seg[i].offset - (vaddr - first) + skipped, file_len)) return -ENOMEM;
+        }
+        if (!out->phdr && h->phoff >= seg[i].offset && h->phoff < seg[i].offset + seg[i].filesz)
+            out->phdr = vaddr + (h->phoff - seg[i].offset);
+        if (end > top) top = end;
         last_prot = prot;
     }
 
-    *entry = base + h->entry;
-    *phnum = h->phnum;
-    current->brk_start = current->brk = top;
+    out->base = base;
+    out->entry = base + h->entry;
+    out->phnum = h->phnum;
+    out->top = top;
     return 0;
 }
 
 // Lays out the stack the way the Linux ABI promises a new program: argument
 // count, argument pointers, environment pointers, the auxiliary vector, and
 // above them the strings themselves. Returns the initial stack pointer.
-static uint64_t build_stack(int argc, char *const argv[], int envc, char *const envp[], uint64_t entry, uint64_t phdr, uint64_t phnum) {
+static uint64_t build_stack(int argc, char *const argv[], int envc, char *const envp[], const struct image *program, uint64_t linker_base) {
     uint64_t sp = STACK_TOP;
     uint64_t *arg_ptr = kmalloc((size_t)(argc + envc + 2) * 8), *env_ptr = arg_ptr + argc + 1;
 
@@ -366,9 +424,9 @@ static uint64_t build_stack(int argc, char *const argv[], int envc, char *const 
     uint32_t a, b, c, d;
     cpuid(1, 0, &a, &b, &c, &d);
     const uint64_t auxv[][2] = {
-        {3, phdr}, {4, 56}, {5, phnum},                            // AT_PHDR, AT_PHENT, AT_PHNUM
+        {3, program->phdr}, {4, 56}, {5, program->phnum},          // AT_PHDR, AT_PHENT, AT_PHNUM
         {6, PAGE_SIZE},                                            // AT_PAGESZ
-        {7, 0}, {8, 0}, {9, entry},                                // AT_BASE, AT_FLAGS, AT_ENTRY
+        {7, linker_base}, {8, 0}, {9, program->entry},             // AT_BASE, AT_FLAGS, AT_ENTRY
         {11, 0}, {12, 0}, {13, 0}, {14, 0},                        // AT_UID, AT_EUID, AT_GID, AT_EGID
         {15, platform}, {16, d}, {17, 100},                        // AT_PLATFORM, AT_HWCAP, AT_CLKTCK
         {23, 0}, {25, random_ptr},                                 // AT_SECURE, AT_RANDOM
@@ -390,16 +448,29 @@ static uint64_t build_stack(int argc, char *const argv[], int envc, char *const 
 }
 
 // Loads a program into the current process, whose address space must be new
-// and empty, and sets its registers for the first instruction.
+// and empty, and sets its registers for the first instruction. A program
+// that names a dynamic linker gets that loaded as well, and it is the
+// linker that runs first: it loads the shared libraries and then jumps to
+// the program.
 static int load_program(inode_t *program, int argc, char *const argv[], int envc, char *const envp[], struct user_regs *regs) {
-    uint64_t entry = 0, phdr = 0, phnum = 0;
+    struct image main_image, linker_image = {0};
     current->mmap_next = MMAP_BASE;
-    int err = load_elf(program->data, program->size, &entry, &phdr, &phnum);
-    if (!err && !vma_add(STACK_TOP - STACK_SIZE, STACK_TOP, PROT_READ | PROT_WRITE)) err = -ENOMEM;
+    int err = map_image(program, PIE_BASE, &main_image);
     if (err) return err;
+    current->brk_start = current->brk = main_image.top;
+    if (main_image.interpreter) {
+        inode_t *linker;
+        if (vfs_lookup(vfs_root(), main_image.interpreter, true, &linker) != 0 || !inode_is(linker, S_IFREG)) {
+            kprintf("linux: %s needs %s, which is not installed\n", current->name, main_image.interpreter);
+            return -ENOENT;
+        }
+        err = map_image(linker, LINKER_BASE, &linker_image);
+        if (err) return err;
+    }
+    if (!vma_add(STACK_TOP - STACK_SIZE, STACK_TOP, PROT_READ | PROT_WRITE)) return -ENOMEM;
     memset(regs, 0, sizeof *regs);
-    regs->rip = entry;
-    regs->rsp = build_stack(argc, argv, envc, envp, entry, phdr, phnum);
+    regs->rip = main_image.interpreter ? linker_image.entry : main_image.entry;
+    regs->rsp = build_stack(argc, argv, envc, envp, &main_image, linker_image.base);
     regs->cs = USER_CS;
     regs->ss = USER_DS;
     regs->rflags = 0x202;  // interrupts on: the timer must be able to take the CPU back
@@ -420,7 +491,6 @@ process_t *process_find(int pid) {
 
 static process_t *process_new(void) {
     process_t *p = kzalloc(sizeof *p);
-    p->vmas = kmalloc(MAX_VMAS * sizeof(vma_t));
     p->pid = next_pid++;
     process_t **tail = &processes;
     while (*tail) tail = &(*tail)->next;
@@ -446,6 +516,8 @@ static void process_teardown(process_t *p) {
     fs_files_close(p);
     vm_destroy(p->pml4);
     p->pml4 = 0;
+    vmas_release(p->vmas, p->nvmas);
+    p->nvmas = 0;
     for (process_t *q = processes; q; q = q->next)
         if (q->ppid == p->pid) q->ppid = initial->pid;
     signal_send(process_find(p->ppid), SIGCHLD);
@@ -497,10 +569,8 @@ int64_t process_fork(struct user_regs *r, uint64_t flags, uint64_t stack, uint64
     process_t *parent = current, *child = process_new();
     int pid = child->pid;
     process_t *next = child->next;
-    vma_t *vmas = child->vmas;
     memcpy(child, parent, sizeof *child);
     child->next = next;
-    child->vmas = vmas;
     child->pid = pid;
     child->ppid = parent->pid;
     child->pending = 0;
@@ -514,16 +584,19 @@ int64_t process_fork(struct user_regs *r, uint64_t flags, uint64_t stack, uint64
     // The child gets its own copy of every page the parent has touched. With
     // CLONE_VM a real kernel would share the memory instead; a copy behaves
     // the same for the usual case of a child that goes straight to exec.
+    child->vmas = kmalloc((size_t)(parent->vma_capacity ? parent->vma_capacity : 1) * sizeof(vma_t));
     memcpy(child->vmas, parent->vmas, (size_t)parent->nvmas * sizeof(vma_t));
     child->pml4 = vm_create();
-    for (int i = 0; i < parent->nvmas; i++)
-        for (uint64_t a = parent->vmas[i].start; a < parent->vmas[i].end; a += PAGE_SIZE) {
+    for (int i = 0; i < parent->nvmas; i++) {
+        const vma_t *v = &parent->vmas[i];
+        if (v->file) vfs_hold(v->file);
+        for (uint64_t a = vm_next_present(parent->pml4, v->start, v->end); a < v->end; a = vm_next_present(parent->pml4, a + PAGE_SIZE, v->end)) {
             uint64_t entry = vm_entry(parent->pml4, a);
-            if (!(entry & VM_PRESENT)) continue;
             uint64_t page = pmm_alloc();
-            memcpy(phys_to_virt(page), (void *)a, PAGE_SIZE);
+            memcpy(phys_to_virt(page), phys_to_virt(entry & 0x000ffffffffff000ULL), PAGE_SIZE);
             vm_map(child->pml4, a, page, entry & (VM_PRESENT | VM_WRITE | VM_USER | VM_NOEXEC));
         }
+    }
     fs_files_fork(parent, child);
 
     if (flags & CLONE_CHILD_CLEARTID) child->clear_child_tid = child_tid;
@@ -642,21 +715,23 @@ int64_t process_exec(struct user_regs *r, uint64_t path, uint64_t argv_ptr, uint
         // cannot be loaded leaves its caller running.
         uint64_t old_pml4 = current->pml4, old_brk_start = current->brk_start, old_brk = current->brk, old_mmap = current->mmap_next;
         vma_t *old_vmas = current->vmas;
-        int old_nvmas = current->nvmas;
+        int old_nvmas = current->nvmas, old_capacity = current->vma_capacity;
         current->pml4 = vm_create();
-        current->vmas = kmalloc(MAX_VMAS * sizeof(vma_t));
-        current->nvmas = 0;
+        current->vmas = NULL;
+        current->nvmas = current->vma_capacity = 0;
         vm_activate(current->pml4);
         struct user_regs fresh;
         err = load_program(program, argc, argv, envc, envp, &fresh);
         if (err) {
             vm_activate(old_pml4);
             vm_destroy(current->pml4);
+            vmas_release(current->vmas, current->nvmas);
             kfree(current->vmas);
-            current->pml4 = old_pml4, current->vmas = old_vmas, current->nvmas = old_nvmas;
+            current->pml4 = old_pml4, current->vmas = old_vmas, current->nvmas = old_nvmas, current->vma_capacity = old_capacity;
             current->brk_start = old_brk_start, current->brk = old_brk, current->mmap_next = old_mmap;
         } else {
             vm_destroy(old_pml4);
+            vmas_release(old_vmas, old_nvmas);
             kfree(old_vmas);
             *r = fresh;
             const char *base = strrchr(name, '/') ? strrchr(name, '/') + 1 : name;
@@ -852,6 +927,7 @@ int linux_run(const char *name, int argc, const char *const argv[]) {
         int wait_status = schedule_until_exit(p);
         apic_timer_stop();
         console_escape_key(false);
+        fbcon_reset_modes();
         if ((wait_status & 0x7f) == 2) kputc('\n');  // ended by Ctrl-C: leave the "^C" on a line of its own
         status = (wait_status & 0x7f) ? 128 + (wait_status & 0x7f) : (wait_status >> 8) & 0xff;
     }

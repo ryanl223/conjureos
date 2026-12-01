@@ -14,6 +14,16 @@ static char cells[MAX_ROWS][MAX_COLS];
 // Escape sequences: 0 in plain text, 1 after ESC, 2 inside "ESC [".
 static int esc_state;
 static unsigned esc_params[4], esc_count;
+static bool esc_private;      // the sequence began "ESC [ ?"
+static bool application_keys; // the program asked for the other set of cursor-key codes
+
+bool fbcon_application_keys(void) {
+    return application_keys;
+}
+
+void fbcon_reset_modes(void) {
+    application_keys = false;
+}
 
 static uint32_t rgb(uint8_t r, uint8_t g, uint8_t b) {
     return ((uint32_t)r << fb->red_mask_shift) | ((uint32_t)g << fb->green_mask_shift) |
@@ -111,6 +121,7 @@ static void put(char c) {
         esc_state = c == '[' ? 2 : 0;
         memset(esc_params, 0, sizeof esc_params);
         esc_count = 0;
+        esc_private = false;
         return;
     }
     if (esc_state == 2) {
@@ -119,9 +130,18 @@ static void put(char c) {
             return;
         }
         if (c == ';') { esc_count++; return; }
-        if (c == '?' || c == '>' || c == '=') return;  // private-mode marker: the sequence is skipped anyway
+        if (c == '?' || c == '>' || c == '=') {
+            esc_private = true;
+            return;
+        }
         esc_state = 0;
-        if (c >= 0x40) control_sequence(c);
+        if (esc_private) {
+            // Terminal modes. The one that matters here is which codes the
+            // cursor keys send; the rest are accepted and ignored.
+            if ((c == 'h' || c == 'l') && esc_params[0] == 1) application_keys = c == 'h';
+        } else if (c >= 0x40) {
+            control_sequence(c);
+        }
         return;
     }
     switch (c) {

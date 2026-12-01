@@ -9,6 +9,10 @@
 void fbcon_init(struct limine_framebuffer *fb);
 void fbcon_putc(char c);
 unsigned fbcon_columns(void);  // characters per line; 80 if there is no screen
+// Terminal modes a program has switched on with escape sequences.
+bool fbcon_application_keys(void);  // cursor keys should send ESC O x instead of ESC [ x
+void fbcon_reset_modes(void);
+
 unsigned fbcon_rows(void);     // lines on the screen; 25 if there is none
 
 // While hidden the console keeps recording text but draws nothing, so that a

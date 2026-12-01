@@ -40,10 +40,16 @@ What works today:
   build machine's list of trusted authorities.
 - A Claude client in Python: chat at the prompt, ask for a program, and run
   what it wrote with `/run`.
-- Linux programs: statically linked x86-64 Linux executables run unmodified
-  in user mode, each in its own address space, through the Linux system-call
-  interface. Several run at once: a timer interrupt and a scheduler share the
-  CPU among them, and `fork`, `exec`, `wait`, pipes and signals work.
+- Linux programs: x86-64 Linux executables run unmodified in user mode, each
+  in its own address space, through the Linux system-call interface. Several
+  run at once: a timer interrupt and a scheduler share the CPU among them,
+  and `fork`, `exec`, `wait`, pipes and signals work.
+- Dynamic linking: programs that use shared libraries are started through
+  the real Linux dynamic linker, with the libraries coming from a root
+  filesystem image made from the build machine's files. Files are mapped
+  into memory a page at a time as they are used. The build machine's
+  CPython 3.14 runs this way, standard library, `sqlite3`, `subprocess` and
+  interactive prompt included.
 - A Linux shell: busybox's `sh` runs interactively, with pipelines,
   redirection, scripts (including `#!` lines), background jobs, Ctrl-C,
   command-line editing with history, and full-screen programs such as `vi`
@@ -58,8 +64,9 @@ Known gaps:
 - The kernel's own shell (Python) and drivers still run in kernel mode, and
   drivers poll instead of using interrupts. The one interrupt in use is the
   timer that shares the CPU among Linux programs.
-- Linux compatibility is still partial: no threads, dynamic linking or
-  sockets yet. Stopping a job with Ctrl-Z is not implemented, `ps` and `top`
+- Linux compatibility is still partial: no threads or sockets yet. File
+  locks are granted without being enforced, and changes made through a
+  shared mapping of a file are not written back to it. Stopping a job with Ctrl-Z is not implemented, `ps` and `top`
   show nothing because `/proc` has no entries for individual processes, and
   a bad pointer passed to a system call ends the program instead of returning
   an error. Linux programs run only while `conjure.exec` is waiting: when
@@ -87,8 +94,8 @@ make run
 
 `make run` builds the kernel, downloads pinned releases of Limine,
 MicroPython, lwIP and Mbed TLS (each checked against a SHA-256), packs
-everything into a disk image and boots it in QEMU with a USB keyboard and a
-network card. It needs KVM. The firmware paths in the `Makefile`
+everything into a disk image and boots it in QEMU with a USB keyboard, a
+network card and 2 GB of memory. It needs KVM. The firmware paths in the `Makefile`
 (`OVMF_CODE`, `OVMF_VARS`) are the Debian ones; override them elsewhere.
 
 To put the keyboard behind a hub:
@@ -176,6 +183,27 @@ The programs in [`user/`](user) are built by the host's compiler as ordinary
 Linux executables and are not modified for ConjureOS. If the build machine has
 a statically linked `busybox`, that is copied onto the boot volume as well,
 and its commands (`ls`, `cat`, `sh`, ...) are available by name.
+
+Dynamically linked programs come from the root filesystem image, which
+[`tools/mkroot.py`](tools/mkroot.py) builds out of files on the build
+machine: each program, the shared libraries `ldd` says it needs, and
+anything else it is told to include, at the same paths they have there. By
+default that is the C library and, if `python3` is installed, Python and its
+standard library:
+
+```python
+>>> conjure.exec('python3')                      # CPython's own prompt
+>>> conjure.exec('python3', '-c', 'print(2**100)')
+```
+
+To add other programs, name them when building:
+
+```
+make run ROOT_PROGRAMS="/usr/bin/file /usr/bin/xxd"
+```
+
+The image is loaded into memory whole at boot, so it counts against the
+machine's memory.
 A system call that is not implemented yet is reported on the console the first
 time a program uses it.
 
@@ -222,6 +250,7 @@ are there for anything lower-level.
 | `python/scripts/` | Python scripts that end up on the boot volume |
 | `libc/` | The small C library ported code is built against |
 | `tools/mkimage.py` | Packs the boot files into a FAT32 disk image |
+| `tools/mkroot.py` | Packs programs and libraries from the build machine into the root filesystem image |
 | `third_party/limine/` | The Limine boot protocol header |
 
 ## Roadmap
@@ -235,7 +264,8 @@ ConjureOS itself:
 3. ~~Processes: a timer interrupt and a scheduler, `fork`, `exec` and `wait`,
    pipes and signals. The milestone is an interactive shell.~~ Done.
 4. Dynamic linking, threads, event polling and sockets. The milestones are
-   Python, then Node or Bun.
+   Python, then Node or Bun. Dynamic linking is done and CPython runs;
+   threads, event polling and sockets are next.
 5. A fuller terminal (colour, cursor movement, a Unicode font) and storage
    that survives a reboot.
 6. Claude Code.
@@ -254,5 +284,6 @@ protocol project (0BSD). The following are downloaded at build time and are
 not part of this repository: the Limine bootloader (BSD-2-Clause), MicroPython
 (MIT, including a maths library derived from musl), lwIP (BSD-3-Clause) and
 Mbed TLS (Apache-2.0 or GPL-2.0-or-later). The list of certificate authorities
-is copied from the build machine. The console font is the 8x16 "Fixed" font
+is copied from the build machine, as are busybox and the programs and
+libraries in the root filesystem image. The console font is the 8x16 "Fixed" font
 from X11, which is in the public domain.

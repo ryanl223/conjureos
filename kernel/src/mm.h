@@ -34,4 +34,6 @@ void vm_activate(uint64_t space);
 void vm_map(uint64_t space, uint64_t virt, uint64_t phys, uint64_t flags);
 uint64_t vm_unmap(uint64_t space, uint64_t virt);  // returns the page that was there, or 0
 uint64_t vm_entry(uint64_t space, uint64_t virt);  // the page table entry, or 0 if there is none
+// The first address from virt on, below end, that has a page; end if there is none.
+uint64_t vm_next_present(uint64_t space, uint64_t virt, uint64_t end);
 void vm_reprotect(uint64_t space, uint64_t virt, uint64_t flags);  // no effect if nothing is mapped

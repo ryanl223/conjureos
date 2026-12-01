@@ -43,7 +43,8 @@ enum {
     SYS_setresgid = 119, SYS_getresgid = 120, SYS_getsid = 124, SYS_rt_sigpending = 127,
     SYS_rt_sigsuspend = 130, SYS_getpriority = 140, SYS_setpriority = 141, SYS_tkill = 200, SYS_futex = 202,
     SYS_sched_getaffinity = 204, SYS_clock_nanosleep = 230, SYS_tgkill = 234, SYS_pselect6 = 270,
-    SYS_ppoll = 271, SYS_pipe2 = 293, SYS_clone3 = 435, SYS_mremap = 25,
+    SYS_ppoll = 271, SYS_pipe2 = 293, SYS_clone3 = 435, SYS_mremap = 25, SYS_flock = 73, SYS_setfsuid = 122,
+    SYS_setfsgid = 123, SYS_fallocate = 285,
 };
 
 static bool user_ok(uint64_t ptr, uint64_t len) {
@@ -192,6 +193,7 @@ void syscall_dispatch(struct user_regs *r) {
     case SYS_fchmodat: ret = fs_chmod((int)a, b, (uint32_t)c); break;
     case SYS_truncate: ret = fs_truncate(a, b); break;
     case SYS_ftruncate: ret = fs_ftruncate(a, b); break;
+    case SYS_fallocate: ret = fs_fallocate(a, (int)b, c, d); break;
     case SYS_chdir: ret = fs_chdir(a); break;
     case SYS_fchdir: ret = fs_fchdir(a); break;
     case SYS_getcwd: ret = fs_getcwd(a, b); break;
@@ -203,7 +205,7 @@ void syscall_dispatch(struct user_regs *r) {
     case SYS_umask: ret = fs_umask((uint32_t)a); break;
     // There is one user and nothing to flush to, so these have nothing to do.
     case SYS_fchmod: case SYS_chown: case SYS_fchown: case SYS_lchown: case SYS_fchownat: case SYS_utimensat:
-    case SYS_fsync: case SYS_fdatasync:
+    case SYS_fsync: case SYS_fdatasync: case SYS_flock: case SYS_setfsuid: case SYS_setfsgid:
         ret = 0;
         break;
     case SYS_sendfile: ret = -ENOSYS; break;  // optional; programs fall back to read and write

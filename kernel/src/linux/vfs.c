@@ -353,6 +353,57 @@ static void add_device(const char *path, int dev) {
     if (node) node->dev = dev;
 }
 
+// The root filesystem image made by tools/mkroot.py: a table of entries,
+// their paths, then the contents of each file on a page boundary. Files are
+// not copied; the tree points into the image.
+struct root_entry {
+    uint32_t mode, name;
+    uint64_t data, size, mtime;
+};
+
+static void unpack_root(const uint8_t *image, uint64_t size) {
+    uint32_t version, count;
+    if (size < 16 || memcmp(image, "CONJROOT", 8) != 0) {
+        kprintf("vfs: /boot/root.img is not a root filesystem image\n");
+        return;
+    }
+    memcpy(&version, image + 8, 4);
+    memcpy(&count, image + 12, 4);
+    if (version != 1 || count > (size - 16) / sizeof(struct root_entry)) {
+        kprintf("vfs: /boot/root.img is damaged, or made by a different version\n");
+        return;
+    }
+    const struct root_entry *entry = (const void *)(image + 16);
+    unsigned added = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const struct root_entry *e = &entry[i];
+        if (e->name >= size || (e->size && (e->data > size || e->size > size - e->data))) continue;
+        const char *path = (const char *)image + e->name;
+        char leaf[256];
+        inode_t *dir, *node;
+        // Entries are sorted, so the directory an entry goes in is already there.
+        if (vfs_lookup_parent(root, path, &dir, leaf) != 0 || vfs_find(dir, leaf)) continue;
+        if ((e->mode & S_IFMT) == S_IFLNK) {
+            char target[1024];
+            if (e->size >= sizeof target) continue;
+            memcpy(target, image + e->data, e->size);
+            target[e->size] = '\0';
+            if (vfs_symlink(dir, leaf, target) == 0) added++;
+            continue;
+        }
+        if ((e->mode & S_IFMT) != S_IFDIR && (e->mode & S_IFMT) != S_IFREG) continue;
+        if (vfs_create(dir, leaf, e->mode, &node) != 0) continue;
+        if (inode_is(node, S_IFREG)) {
+            node->data = (uint8_t *)(image + e->data);
+            node->size = node->capacity = e->size;
+            node->borrowed = true;
+            node->mtime = (int64_t)e->mtime;
+        }
+        added++;
+    }
+    kprintf("vfs: root filesystem image: %u files and directories, %lu MiB\n", added, size >> 20);
+}
+
 void vfs_init(void) {
     root = new_inode(S_IFDIR | 0755);
     root->nlink = 2;
@@ -368,6 +419,10 @@ void vfs_init(void) {
         uint64_t size;
         const void *data = boot_file_data(i, &size);
         const char *path = boot_file_path(i);
+        if (strcmp(path, "/boot/root.img") == 0) {
+            unpack_root(data, size);
+            continue;
+        }
         bool program = strncmp(path, "/boot/bin/", 10) == 0;
         inode_t *file = vfs_add_file(path, data, size, S_IFREG | (program ? 0755 : 0644), true);
         if (file && program) vfs_link(vfs_find(root, "bin"), path + 10, file);

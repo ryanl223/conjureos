@@ -162,6 +162,28 @@ uint64_t vm_entry(uint64_t space, uint64_t virt) {
     return entry ? *entry : 0;
 }
 
+// Walks past whole missing page tables at a time, so that a huge mapping
+// with few pages in it is quick to go through.
+uint64_t vm_next_present(uint64_t space, uint64_t virt, uint64_t end) {
+    while (virt < end) {
+        uint64_t *table = phys_to_virt(space);
+        int level = 3;
+        for (; level > 0; level--) {
+            uint64_t entry = table[(virt >> (12 + 9 * level)) & 0x1ff];
+            if (!(entry & PTE_PRESENT) || (entry & PTE_HUGE)) break;
+            table = phys_to_virt(entry & PTE_ADDR);
+        }
+        if (level == 0) {
+            if (table[(virt >> 12) & 0x1ff] & PTE_PRESENT) return virt;
+            virt += PAGE_SIZE;
+        } else {
+            uint64_t span = 1ULL << (12 + 9 * level);
+            virt = (virt & ~(span - 1)) + span;
+        }
+    }
+    return end;
+}
+
 void vm_reprotect(uint64_t space, uint64_t virt, uint64_t flags) {
     uint64_t *entry = find_entry(space, virt, false, 0);
     if (!entry || !(*entry & PTE_PRESENT)) return;

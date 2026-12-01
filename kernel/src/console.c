@@ -1,4 +1,5 @@
 #include "console.h"
+#include "fbcon.h"
 #include "input.h"
 #include "io.h"
 #include "lib.h"
@@ -19,6 +20,13 @@ static void emit(const char *s) {
 }
 
 // Queues the characters a key produces; false if it produces none.
+// The cursor keys have two sets of codes; full-screen programs commonly ask
+// the terminal for the second.
+static void cursor_key(char letter) {
+    char sequence[4] = {'\x1b', fbcon_application_keys() ? 'O' : '[', letter, '\0'};
+    emit(sequence);
+}
+
 static bool escape_key;
 
 void console_escape_key(bool on) {
@@ -28,12 +36,12 @@ void console_escape_key(bool on) {
 static bool translate(uint8_t key, uint8_t mods) {
     char one[2] = {0, 0};
     switch (key) {
-    case KEY_UP:        emit("\x1b[A"); return true;
-    case KEY_DOWN:      emit("\x1b[B"); return true;
-    case KEY_RIGHT:     emit("\x1b[C"); return true;
-    case KEY_LEFT:      emit("\x1b[D"); return true;
-    case KEY_HOME:      emit("\x1b[H"); return true;
-    case KEY_END:       emit("\x1b[F"); return true;
+    case KEY_UP:        cursor_key('A'); return true;
+    case KEY_DOWN:      cursor_key('B'); return true;
+    case KEY_RIGHT:     cursor_key('C'); return true;
+    case KEY_LEFT:      cursor_key('D'); return true;
+    case KEY_HOME:      cursor_key('H'); return true;
+    case KEY_END:       cursor_key('F'); return true;
     case KEY_DELETE:    emit("\x1b[3~"); return true;
     case 0x49:          emit("\x1b[2~"); return true;  // Insert
     case 0x4b:          emit("\x1b[5~"); return true;  // Page Up

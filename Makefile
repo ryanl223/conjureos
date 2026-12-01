@@ -65,7 +65,7 @@ OBJS := $(patsubst %,$(BUILD)/obj/%.o,$(basename $(SRCS)))
 # behind QEMU's built-in NAT, which needs no setup on the host. The disk is
 # attached as virtio because the firmware (OVMF) intermittently stalls for
 # half a minute before booting from an emulated SATA, NVMe or USB disk here.
-QEMU_FLAGS := -M q35,i8042=off -enable-kvm -cpu host -m 512 \
+QEMU_FLAGS := -M q35,i8042=off -enable-kvm -cpu host -m 2048 \
     -drive if=pflash,unit=0,format=raw,readonly=on,file=$(OVMF_CODE) \
     -drive if=pflash,unit=1,format=raw,file=$(BUILD)/ovmf_vars.fd \
     -drive if=none,id=disk,format=raw,file=$(IMAGE) -device virtio-blk-pci,drive=disk \
@@ -91,6 +91,25 @@ ESP_SCRIPTS += $(ESP)/boot/bin/busybox
 BOOT_FILES  += bin/busybox
 endif
 endif
+
+# The root filesystem image: dynamically linked programs from the build
+# machine, with the shared libraries they need, at the paths they have here.
+# By default that is the C library (for the dynamically linked test
+# programs) and, if installed, Python with its standard library. Add more
+# with ROOT_PROGRAMS="/usr/bin/foo /usr/bin/bar".
+ROOT_IMAGE    := $(ESP)/boot/root.img
+DYN_PROGS     := $(addsuffix -dyn,$(filter-out tiny,$(USER_PROGS)))
+HOST_PYTHON   := $(shell command -v python3 2>/dev/null)
+PYTHON_STDLIB := $(if $(HOST_PYTHON),$(shell python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))'))
+ROOT_PROGRAMS ?=
+ROOT_ARGS     := $(foreach p,$(DYN_PROGS),--map $(BUILD)/user/$(p)=/usr/bin/$(p)) \
+    $(foreach p,$(HOST_PYTHON) $(ROOT_PROGRAMS),--program $(p)) \
+    $(if $(PYTHON_STDLIB),--tree $(PYTHON_STDLIB)) \
+    $(foreach t,test idlelib tkinter turtledemo ensurepip pydoc_data,--exclude '$(PYTHON_STDLIB)/$(t)') \
+    --exclude '*/config-3*' --exclude '*/_tkinter*' \
+    $(foreach t,v/vt100 l/linux x/xterm,--file /usr/share/terminfo/$(t) --file /lib/terminfo/$(t))
+ESP_SCRIPTS += $(ROOT_IMAGE)
+BOOT_FILES  += root.img
 
 # The Claude client reads an Anthropic API key from the boot volume. It is
 # taken from the ANTHROPIC_API_KEY environment variable, or else from
@@ -131,6 +150,15 @@ $(BUILD)/user/tiny: user/tiny.c
 $(BUILD)/user/%: user/%.c
 	@mkdir -p $(dir $@)
 	gcc -O2 -static -o $@ $<
+
+# The same programs linked the usual way, against shared libraries.
+$(BUILD)/user/%-dyn: user/%.c
+	@mkdir -p $(dir $@)
+	gcc -O2 -o $@ $< -lpthread
+
+$(ROOT_IMAGE): tools/mkroot.py Makefile $(addprefix $(BUILD)/user/,$(DYN_PROGS))
+	@mkdir -p $(dir $@)
+	python3 tools/mkroot.py $@ $(ROOT_ARGS)
 
 $(ESP)/boot/bin/%: $(BUILD)/user/%
 	@mkdir -p $(dir $@)

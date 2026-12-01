@@ -38,6 +38,7 @@ int64_t fs_link(int64_t from_dirfd, uint64_t from, int64_t to_dirfd, uint64_t to
 int64_t fs_chmod(int64_t dirfd, uint64_t path, uint32_t mode);
 int64_t fs_truncate(uint64_t path, uint64_t size);
 int64_t fs_ftruncate(uint64_t fd, uint64_t size);
+int64_t fs_fallocate(uint64_t fd, int mode, uint64_t offset, uint64_t len);
 int64_t fs_chdir(uint64_t path);
 int64_t fs_fchdir(uint64_t fd);
 int64_t fs_getcwd(uint64_t buf, uint64_t size);

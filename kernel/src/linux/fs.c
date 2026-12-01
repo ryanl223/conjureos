@@ -589,6 +589,16 @@ static int64_t change_dir(inode_t *dir) {
     return 0;
 }
 
+// Makes sure a file is at least offset + len bytes long.
+int64_t fs_fallocate(uint64_t fd, int mode, uint64_t offset, uint64_t len) {
+    open_file_t *f = file_of(fd);
+    if (!f) return -EBADF;
+    if (!inode_is(f->inode, S_IFREG)) return -ENODEV;
+    if (mode & ~1) return -EOPNOTSUPP;  // only plain allocation, with or without "keep the size"
+    if (!(mode & 1) && offset + len > f->inode->size) return vfs_truncate(f->inode, offset + len);
+    return 0;
+}
+
 int64_t fs_chdir(uint64_t path) {
     inode_t *dir;
     int err = resolve(AT_FDCWD, path, true, &dir);
@@ -639,6 +649,15 @@ int64_t fs_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg) {
     case 4:                                             // F_SETFL: only these two can change
         f->flags = (f->flags & ~(O_APPEND | O_NONBLOCK)) | ((int)arg & (O_APPEND | O_NONBLOCK));
         return 0;
+    // File locks are granted without being recorded: nothing here yet has
+    // two programs contending for a file.
+    case 5: case 36:                                    // F_GETLK, F_OFD_GETLK: nobody holds one
+        if (!user_ok(arg, 32)) return -EFAULT;
+        *(int16_t *)arg = 2;                            // F_UNLCK
+        return 0;
+    case 6: case 7: case 37: case 38: return 0;         // F_SETLK, F_SETLKW and the "open file description" forms
+    case 8: case 9: return 0;                           // F_SETOWN, F_GETOWN
+    case 1031: case 1032: return f->pipe ? PIPE_SIZE : -EBADF;  // F_SETPIPE_SZ, F_GETPIPE_SZ
     }
     return -EINVAL;
 }

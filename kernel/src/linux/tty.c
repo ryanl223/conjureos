@@ -185,6 +185,7 @@ int64_t tty_ioctl(uint64_t request, uint64_t arg) {
         *(int *)arg = (int)q_len;
         return 0;
     case 0x540e:  // TIOCSCTTY
+    case 0x5414:  // TIOCSWINSZ: the screen is the size it is
         return 0;
     case 0x540b:  // TCFLSH: drop unread input
         q_head = q_len = lines = edit_len = 0;

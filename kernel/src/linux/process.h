@@ -7,7 +7,7 @@
 // scheduler. Signals are in signal.c, the terminal in tty.c, files in fs.c.
 
 #define USER_TOP 0x0000800000000000ULL  // the user half of the address space ends here
-#define MAX_VMAS 1024
+#define MAX_VMAS 65536
 #define MAX_FDS  256
 #define NSIG     64
 
@@ -23,10 +23,14 @@ struct user_regs {
 };
 
 // A stretch of the address space a process may use. Pages inside one are
-// given real memory the first time they are touched.
+// given real memory the first time they are touched: zeroes, or for a
+// mapping of a file, a private copy of that part of the file.
 typedef struct {
     uint64_t start, end;
     int prot;
+    inode_t *file;      // NULL for anonymous memory; held while mapped
+    uint64_t offset;    // where in the file the mapping starts
+    uint64_t file_len;  // how many bytes from start come from the file; beyond that, zeroes
 } vma_t;
 
 struct open_file;
@@ -62,7 +66,7 @@ typedef struct process {
 
     uint64_t pml4;
     vma_t *vmas;  // sorted by address, never overlapping
-    int nvmas;
+    int nvmas, vma_capacity;
     uint64_t brk_start, brk, mmap_next;
 
     struct open_file *fds[MAX_FDS];
