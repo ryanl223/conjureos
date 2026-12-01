@@ -211,7 +211,8 @@ standard library:
 ```
 
 To add other programs, name them when building; `ROOT_TREES` adds whole
-directories. Node.js as packaged by Debian and Ubuntu, for example, keeps
+directories and `ROOT_MAPS` puts a file in under another name
+(`ROOT_MAPS=/some/where/tool=/usr/bin/tool`). Node.js as packaged by Debian and Ubuntu, for example, keeps
 part of itself under `/usr/share/nodejs`:
 
 ```
@@ -226,7 +227,8 @@ make run ROOT_PROGRAMS=/usr/bin/node ROOT_TREES=/usr/share/nodejs
 The image is loaded into memory whole at boot, so it counts against the
 machine's memory.
 A system call that is not implemented yet is reported on the console the first
-time a program uses it.
+time a program uses it, and `conjure.trace(True)` logs every system call
+programs make to the serial port.
 
 ### Writing a game in Python
 
@@ -251,6 +253,7 @@ example in about fifty lines. The `conjure` module is small:
 | `columns()` | Width of the text console in characters |
 | `listdir(path)`, `mkdir(path)`, `remove(path)` | Directories and deleting; `open()` is Python's own |
 | `exec(name, *args)` | Run a Linux program; returns its exit status |
+| `trace(on)` | Log the system calls Linux programs make to the serial port |
 
 For the network, [`https.py`](python/scripts/https.py) is a small HTTPS client
 (`https.request(method, host, path, headers, body)`), and `socket` and `tls`

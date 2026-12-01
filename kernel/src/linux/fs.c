@@ -188,11 +188,46 @@ static int base_dir(int64_t dirfd, const char *path, inode_t **out) {
 }
 
 // Copies a path in from the program and looks it up.
+// "/proc/self/fd/N" (and "/dev/fd/N") stand for whatever descriptor N is
+// open on. Programs use them to find out the path of a file they have
+// open, and to open it again.
+static open_file_t *descriptor_named(const char *path) {
+    const char *digits = NULL;
+    if (strncmp(path, "/proc/self/fd/", 14) == 0) digits = path + 14;
+    else if (strncmp(path, "/dev/fd/", 8) == 0) digits = path + 8;
+    if (!digits || !*digits) return NULL;
+    uint64_t fd = 0;
+    for (; *digits; digits++) {
+        if (*digits < '0' || *digits > '9' || fd >= MAX_FDS) return NULL;
+        fd = fd * 10 + (uint64_t)(*digits - '0');
+    }
+    return file_of(fd);
+}
+
 static int resolve(int64_t dirfd, uint64_t path, bool follow, inode_t **out) {
     inode_t *base;
     int err = user_path(path, path_a);
-    if (!err) err = base_dir(dirfd, path_a, &base);
+    if (err) return err;
+    open_file_t *named = descriptor_named(path_a);
+    if (named) {
+        *out = named->inode;
+        return 0;
+    }
+    if (strcmp(path_a, "/proc/self/cwd") == 0 && follow) {
+        *out = current->files->cwd;
+        return 0;
+    }
+    err = base_dir(dirfd, path_a, &base);
     return err ? err : vfs_lookup(base, path_a, follow, out);
+}
+
+// What readlink says about a descriptor: the path of a file or directory,
+// or a description of anything else.
+static int describe(open_file_t *f, char *buf, size_t size) {
+    if (f->pipe) return ksnprintf(buf, size, "pipe:[%lu]", f->inode->ino);
+    if (f->ops) return ksnprintf(buf, size, (f->inode->mode & 0170000) == 0140000 ? "socket:[%lu]" : "anon_inode:[%lu]", f->inode->ino);
+    int n = vfs_path(f->inode, buf, size);
+    return n > 0 ? n - 1 : ksnprintf(buf, size, "/ (deleted)");
 }
 
 static int resolve_parent(int64_t dirfd, uint64_t path, char *buf, inode_t **dir, char *name) {
@@ -218,6 +253,12 @@ int64_t fs_open(int64_t dirfd, uint64_t path, int flags, uint32_t mode) {
     if (err) return err;
 
     bool writing = (flags & O_ACCMODE) != 0;
+    open_file_t *named = descriptor_named(path_a);
+    if (named && (named->pipe || named->ops)) {
+        // Opening a pipe or socket again by its descriptor's name gives
+        // another descriptor for the same end of it.
+        return install(named, 0, flags & O_CLOEXEC);
+    }
     if (inode_is(inode, S_IFREG) && inode->dev) {
         // A file whose contents the kernel makes up when asked, such as
         // /proc/self/maps: what is opened is a copy made at this moment.
@@ -416,6 +457,22 @@ int64_t fs_vector(uint64_t fd, uint64_t iov, uint64_t count, bool write) {
     return total;
 }
 
+// The same with a position given (preadv and pwritev); -1 means the
+// file's own position.
+int64_t fs_vector_at(uint64_t fd, uint64_t iov, uint64_t count, int64_t pos, bool write) {
+    if (pos == -1) return fs_vector(fd, iov, count, write);
+    if (pos < 0 || count > 1024 || (count && !user_ok(iov, count * 16))) return -EINVAL;
+    const uint64_t *v = (const uint64_t *)iov;
+    int64_t total = 0;
+    for (uint64_t i = 0; i < count; i++) {
+        int64_t n = write ? fs_pwrite(fd, v[2 * i], v[2 * i + 1], (uint64_t)(pos + total)) : fs_pread(fd, v[2 * i], v[2 * i + 1], (uint64_t)(pos + total));
+        if (n < 0) return total ? total : n;
+        total += n;
+        if ((uint64_t)n < v[2 * i + 1]) break;
+    }
+    return total;
+}
+
 int64_t fs_lseek(uint64_t fd, int64_t offset, int whence) {
     open_file_t *f = file_of(fd);
     if (!f) return -EBADF;
@@ -560,7 +617,18 @@ int64_t fs_access(int64_t dirfd, uint64_t path) {
 
 int64_t fs_readlink(int64_t dirfd, uint64_t path, uint64_t buf, uint64_t len) {
     inode_t *inode;
-    int err = resolve(dirfd, path, false, &inode);
+    int err = user_path(path, path_a);
+    if (err) return err;
+    open_file_t *named = descriptor_named(path_a);
+    if (named || strcmp(path_a, "/proc/self/cwd") == 0) {
+        if (!user_ok(buf, len)) return -EFAULT;
+        int n = named ? describe(named, path_b, sizeof path_b) : vfs_path(current->files->cwd, path_b, sizeof path_b) - 1;
+        if (n < 0) return -ENOENT;
+        if ((uint64_t)n > len) n = (int)len;
+        memcpy((void *)buf, path_b, (size_t)n);
+        return n;
+    }
+    err = resolve(dirfd, path, false, &inode);
     if (err) return err;
     if (!inode_is(inode, S_IFLNK)) return -EINVAL;
     if (!user_ok(buf, len)) return -EFAULT;

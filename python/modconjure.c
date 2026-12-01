@@ -171,6 +171,14 @@ static mp_obj_t conjure_exec(size_t n_args, const mp_obj_t *args) {
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(conjure_exec_obj, 1, 32, conjure_exec);
 
 // columns(): how many characters fit on a line of the text console.
+// trace(on): log every system call Linux programs make to the serial port.
+// A debugging aid: it shows what a program was doing when it gave up.
+static mp_obj_t conjure_trace(mp_obj_t on) {
+    linux_trace = mp_obj_is_true(on);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(conjure_trace_obj, conjure_trace);
+
 static mp_obj_t conjure_columns(void) {
     return MP_OBJ_NEW_SMALL_INT(fbcon_columns());
 }
@@ -230,6 +238,7 @@ static const mp_rom_map_elem_t conjure_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_files), MP_ROM_PTR(&conjure_files_obj)},
     {MP_ROM_QSTR(MP_QSTR_columns), MP_ROM_PTR(&conjure_columns_obj)},
     {MP_ROM_QSTR(MP_QSTR_exec), MP_ROM_PTR(&conjure_exec_obj)},
+    {MP_ROM_QSTR(MP_QSTR_trace), MP_ROM_PTR(&conjure_trace_obj)},
     {MP_ROM_QSTR(MP_QSTR_listdir), MP_ROM_PTR(&conjure_listdir_obj)},
     {MP_ROM_QSTR(MP_QSTR_remove), MP_ROM_PTR(&conjure_remove_obj)},
     {MP_ROM_QSTR(MP_QSTR_mkdir), MP_ROM_PTR(&conjure_mkdir_obj)},

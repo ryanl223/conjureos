@@ -59,8 +59,9 @@ int vfs_truncate(inode_t *file, uint64_t size);
 // Entries of a directory by position: 0 is ".", 1 is "..", then the rest.
 bool vfs_entry(inode_t *dir, uint64_t index, const char **name, inode_t **inode);
 
-// Writes the absolute path of a directory into buf. Returns its length
-// including the terminator, or -ERANGE.
+// Writes the absolute path of a directory, or of a file by the name it was
+// first given, into buf. Returns its length including the terminator,
+// -ERANGE if it does not fit, or -ENOENT if it no longer has a name.
 int vfs_path(inode_t *dir, char *buf, size_t size);
 
 // Holding on to an inode that might otherwise be deleted meanwhile.

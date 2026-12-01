@@ -96,15 +96,17 @@ endif
 # machine, with the shared libraries they need, at the paths they have here.
 # By default that is the C library (for the dynamically linked test
 # programs) and, if installed, Python with its standard library. Add more
-# programs with ROOT_PROGRAMS="/usr/bin/foo /usr/bin/bar" and whole
-# directories with ROOT_TREES="/usr/share/foo".
+# programs with ROOT_PROGRAMS="/usr/bin/foo /usr/bin/bar", whole directories
+# with ROOT_TREES="/usr/share/foo", and files under another name with
+# ROOT_MAPS="/some/where/tool=/usr/bin/tool".
 ROOT_IMAGE    := $(ESP)/boot/root.img
 DYN_PROGS     := $(addsuffix -dyn,$(filter-out tiny,$(USER_PROGS)))
 HOST_PYTHON   := $(shell command -v python3 2>/dev/null)
 PYTHON_STDLIB := $(if $(HOST_PYTHON),$(shell python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))'))
 ROOT_PROGRAMS ?=
 ROOT_TREES    ?=
-ROOT_ARGS     := $(foreach p,$(DYN_PROGS),--map $(BUILD)/user/$(p)=/usr/bin/$(p)) \
+ROOT_MAPS     ?=
+ROOT_ARGS     := $(foreach p,$(DYN_PROGS),--map $(BUILD)/user/$(p)=/usr/bin/$(p)) $(foreach m,$(ROOT_MAPS),--map $(m)) \
     $(foreach p,$(HOST_PYTHON) $(ROOT_PROGRAMS),--program $(p)) \
     $(if $(PYTHON_STDLIB),--tree $(PYTHON_STDLIB)) $(foreach t,$(ROOT_TREES),--tree $(t)) \
     $(foreach t,test idlelib tkinter turtledemo ensurepip pydoc_data,--exclude '$(PYTHON_STDLIB)/$(t)') \

@@ -114,6 +114,7 @@ typedef struct process {
 } process_t;
 
 extern process_t *current;  // the thread whose system call or fault is being handled
+extern bool linux_trace;    // log every system call to the serial port
 
 void linux_init(void);
 
@@ -205,7 +206,7 @@ int64_t socket_getopt(uint64_t fd, int level, int option, uint64_t value, uint64
 uint32_t socket_dns_server(void);  // IPv4 address in network byte order, or 0
 
 // Files whose contents are made up when they are opened (proc.c).
-enum { PROC_MAPS = 1, PROC_STATUS, PROC_STAT, PROC_MEMINFO, PROC_UPTIME, PROC_LOADAVG, PROC_CPU_STAT, PROC_RESOLV };
+enum { PROC_MAPS = 1, PROC_STATUS, PROC_STAT, PROC_MEMINFO, PROC_UPTIME, PROC_LOADAVG, PROC_CPU_STAT, PROC_RESOLV, PROC_STATM };
 inode_t *proc_snapshot(int which);
 
 // The terminal.

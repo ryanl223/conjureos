@@ -6,6 +6,7 @@
 #include "linux/process.h"
 #include "mm.h"
 #include "rtc.h"
+#include "serial.h"
 #include "time.h"
 
 // The Linux x86-64 system calls implemented so far. Numbers and argument
@@ -48,6 +49,8 @@ enum {
     SYS_epoll_ctl = 233, SYS_epoll_pwait = 281, SYS_timerfd_create = 283, SYS_eventfd = 284,
     SYS_timerfd_settime = 286, SYS_timerfd_gettime = 287, SYS_eventfd2 = 290, SYS_epoll_create1 = 291,
     SYS_close_range = 436, SYS_epoll_pwait2 = 441, SYS_capget = 125, SYS_membarrier = 324, SYS_mlock = 149,
+    SYS_fadvise64 = 221, SYS_copy_file_range = 326,
+    SYS_preadv = 295, SYS_pwritev = 296, SYS_preadv2 = 327, SYS_pwritev2 = 328,
     SYS_socket = 41, SYS_connect = 42, SYS_accept = 43, SYS_sendto = 44, SYS_recvfrom = 45, SYS_sendmsg = 46,
     SYS_recvmsg = 47, SYS_shutdown = 48, SYS_bind = 49, SYS_listen = 50, SYS_getsockname = 51, SYS_getpeername = 52,
     SYS_socketpair = 53, SYS_setsockopt = 54, SYS_getsockopt = 55, SYS_accept4 = 288, SYS_recvmmsg = 299,
@@ -134,6 +137,17 @@ static void unimplemented(const struct user_regs *r) {
 
 _Noreturn void user_leave(int status);  // arch/usermode.S
 
+bool linux_trace;
+
+// One line per call on the serial port only: who, which call, its first
+// four arguments and what it returned.
+static void trace(const struct user_regs *r, uint64_t number, int64_t ret) {
+    char line[160];
+    int n = ksnprintf(line, sizeof line, "[%d %s] %lu(0x%lx, 0x%lx, 0x%lx, 0x%lx) = %ld\r\n", current->pid, current->name, number, r->rdi,
+                      r->rsi, r->rdx, r->r10, ret);
+    for (int i = 0; i < n && line[i]; i++) serial_putc(line[i]);
+}
+
 void syscall_dispatch(struct user_regs *r) {
     // Drivers are polled, so a busy program has to give them a turn here.
     static uint64_t next_poll;
@@ -145,7 +159,25 @@ void syscall_dispatch(struct user_regs *r) {
     current->restarting = false;
     bool yield = false;
 
-    uint64_t a = r->rdi, b = r->rsi, c = r->rdx, d = r->r10, e = r->r8, f = r->r9;
+    uint64_t a = r->rdi, b = r->rsi, c = r->rdx, d = r->r10, e = r->r8, f = r->r9, number = r->rax;
+
+    // An argument that is an int in the C interface is 32 bits wide,
+    // whatever else the register holds. For descriptors that has to be
+    // honoured: some callers leave other things in the upper half.
+    static const uint16_t descriptor_first[] = {
+        SYS_read, SYS_write, SYS_close, SYS_fstat, SYS_lseek, SYS_ioctl, SYS_pread64, SYS_pwrite64, SYS_readv, SYS_writev,
+        SYS_dup, SYS_dup2, SYS_dup3, SYS_fcntl, SYS_flock, SYS_fsync, SYS_fdatasync, SYS_ftruncate, SYS_getdents64,
+        SYS_fchdir, SYS_fchmod, SYS_fchown, SYS_fstatfs, SYS_fallocate, SYS_fadvise64, SYS_preadv, SYS_pwritev,
+        SYS_preadv2, SYS_pwritev2, SYS_epoll_ctl, SYS_epoll_wait, SYS_epoll_pwait, SYS_epoll_pwait2,
+        SYS_timerfd_settime, SYS_timerfd_gettime, SYS_connect, SYS_accept, SYS_accept4, SYS_sendto, SYS_recvfrom,
+        SYS_sendmsg, SYS_recvmsg, SYS_sendmmsg, SYS_recvmmsg, SYS_shutdown, SYS_bind, SYS_listen, SYS_getsockname,
+        SYS_getpeername, SYS_setsockopt, SYS_getsockopt, SYS_close_range, SYS_copy_file_range, SYS_sendfile,
+        SYS_select, SYS_pselect6,
+    };
+    for (unsigned i = 0; i < sizeof descriptor_first / sizeof descriptor_first[0]; i++)
+        if (number == descriptor_first[i]) a = (uint32_t)a;
+    if (number == SYS_dup2 || number == SYS_dup3 || number == SYS_close_range) b = (uint32_t)b;
+    if (number == SYS_epoll_ctl) c = (uint32_t)c;
     int64_t ret;
     switch (r->rax) {
     // Files and directories.
@@ -159,6 +191,8 @@ void syscall_dispatch(struct user_regs *r) {
     case SYS_pwrite64: ret = fs_pwrite(a, b, c, d); break;
     case SYS_readv: ret = fs_vector(a, b, c, false); break;
     case SYS_writev: ret = fs_vector(a, b, c, true); break;
+    case SYS_preadv: case SYS_preadv2: ret = fs_vector_at(a, b, c, (int64_t)d, false); break;
+    case SYS_pwritev: case SYS_pwritev2: ret = fs_vector_at(a, b, c, (int64_t)d, true); break;
     case SYS_lseek: ret = fs_lseek(a, (int64_t)b, (int)c); break;
     case SYS_stat: ret = fs_stat(AT_FDCWD, a, b, 0); break;
     case SYS_lstat: ret = fs_stat(AT_FDCWD, a, b, AT_SYMLINK_NOFOLLOW); break;
@@ -201,7 +235,8 @@ void syscall_dispatch(struct user_regs *r) {
     case SYS_fsync: case SYS_fdatasync: case SYS_flock: case SYS_setfsuid: case SYS_setfsgid:
         ret = 0;
         break;
-    case SYS_sendfile: ret = -ENOSYS; break;  // optional; programs fall back to read and write
+    case SYS_sendfile: case SYS_copy_file_range: ret = -ENOSYS; break;  // optional; programs fall back to read and write
+    case SYS_fadvise64: ret = 0; break;  // advice about reading ahead, for which there is no use
 
     // Memory.
     case SYS_mmap: ret = linux_mmap(a, b, (int)c, (int)d, (int64_t)(int)e, f); break;
@@ -477,6 +512,8 @@ void syscall_dispatch(struct user_regs *r) {
         ret = -ENOSYS;
     }
 
+    // Reading the clock is left out of the trace: programs do it constantly.
+    if (linux_trace && ret != -ERESTARTSYS && number != SYS_clock_gettime && number != SYS_gettimeofday) trace(r, number, ret);
     if (ret == -ERESTARTSYS) {
         // The call has to wait. The process is put aside with its registers
         // set to make the same call again when whatever it waits for happens.

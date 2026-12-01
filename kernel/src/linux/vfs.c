@@ -70,6 +70,8 @@ static void add_entry(inode_t *dir, const char *name, inode_t *inode) {
     if (inode_is(inode, S_IFDIR)) {
         inode->parent = dir;
         dir->nlink++;  // the new directory's ".."
+    } else if (!inode->parent) {
+        inode->parent = dir;  // where to find a name for it, when asked for its path
     }
     dir->mtime = (int64_t)rtc_now();
 }
@@ -82,6 +84,7 @@ static inode_t *remove_entry(inode_t *dir, const char *name) {
         *link = e->next;
         kfree(e);
         inode->nlink--;
+        if (!inode_is(inode, S_IFDIR) && inode->parent == dir) inode->parent = NULL;
         if (inode_is(inode, S_IFDIR)) dir->nlink--;
         dir->mtime = (int64_t)rtc_now();
         return inode;
@@ -289,7 +292,7 @@ int vfs_path(inode_t *dir, char *buf, size_t size) {
     int result = 0;
     for (inode_t *d = dir; d != root; d = d->parent) {
         const char *name = NULL;
-        for (struct dir_entry *e = d->parent->entries; e; e = e->next)
+        for (struct dir_entry *e = d->parent ? d->parent->entries : NULL; e; e = e->next)
             if (e->inode == d) name = e->name;
         size_t n = name ? strlen(name) : 0;
         if (!name || n + 1 > at) { result = -ENOENT; break; }
@@ -415,7 +418,7 @@ void vfs_init(void) {
     root->nlink = 2;
     root->parent = root;
 
-    static const char *const dirs[] = {"/bin/", "/dev/", "/etc/", "/home/", "/proc/self/", "/root/", "/tmp/", "/usr/bin/", "/var/tmp/"};
+    static const char *const dirs[] = {"/bin/", "/dev/", "/etc/", "/home/", "/proc/self/fd/", "/root/", "/tmp/", "/usr/bin/", "/var/tmp/"};
     char leaf[256];
     for (unsigned i = 0; i < sizeof dirs / sizeof dirs[0]; i++) make_dirs(dirs[i], leaf);
 
@@ -444,6 +447,7 @@ void vfs_init(void) {
     vfs_set_link("/dev/stdin", "/dev/tty");
     vfs_set_link("/dev/stdout", "/dev/tty");
     vfs_set_link("/dev/stderr", "/dev/tty");
+    vfs_set_link("/dev/fd", "/proc/self/fd");
 
     add_text("/etc/passwd", "root:x:0:0:root:/root:/bin/sh\n");
     add_text("/etc/group", "root:x:0:\n");
@@ -465,7 +469,7 @@ void vfs_init(void) {
     add_text("/etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files dns\n");
     // These describe whoever reads them, at that moment (proc.c).
     static const struct { const char *path; int which; } live[] = {
-        {"/proc/self/maps", PROC_MAPS}, {"/proc/self/status", PROC_STATUS}, {"/proc/self/stat", PROC_STAT},
+        {"/proc/self/maps", PROC_MAPS}, {"/proc/self/status", PROC_STATUS}, {"/proc/self/stat", PROC_STAT}, {"/proc/self/statm", PROC_STATM},
         {"/proc/meminfo", PROC_MEMINFO}, {"/proc/uptime", PROC_UPTIME}, {"/proc/loadavg", PROC_LOADAVG},
         {"/proc/stat", PROC_CPU_STAT}, {"/etc/resolv.conf", PROC_RESOLV},
     };

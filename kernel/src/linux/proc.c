@@ -33,6 +33,9 @@ inode_t *proc_snapshot(int which) {
                       current->tgid, current->name, current->ppid, current->pgid, current->sid, current->pgid, threads,
                       size_kb * 1024, size_kb / 4);
         break;
+    case PROC_STATM:  // sizes in pages: total, resident, shared, code, (unused), data, (unused)
+        n = ksnprintf(text, sizeof text, "%lu %lu 0 0 0 %lu 0\n", size_kb / 4, size_kb / 4, size_kb / 4);
+        break;
     case PROC_MEMINFO:
         n = ksnprintf(text, sizeof text, "MemTotal:       %lu kB\nMemFree:        %lu kB\nMemAvailable:   %lu kB\nBuffers:        0 kB\n"
                       "Cached:         0 kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\n", pmm_total_kb(), pmm_free_kb(), pmm_free_kb());

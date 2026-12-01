@@ -55,6 +55,7 @@ int64_t fs_write(uint64_t fd, uint64_t buf, uint64_t len);
 int64_t fs_pread(uint64_t fd, uint64_t buf, uint64_t len, uint64_t pos);
 int64_t fs_pwrite(uint64_t fd, uint64_t buf, uint64_t len, uint64_t pos);
 int64_t fs_vector(uint64_t fd, uint64_t iov, uint64_t count, bool write);
+int64_t fs_vector_at(uint64_t fd, uint64_t iov, uint64_t count, int64_t pos, bool write);
 int64_t fs_lseek(uint64_t fd, int64_t offset, int whence);
 int64_t fs_stat(int64_t dirfd, uint64_t path, uint64_t out, int flags);
 int64_t fs_fstat(uint64_t fd, uint64_t out);
