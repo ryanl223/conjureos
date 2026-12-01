@@ -4,6 +4,7 @@
 #include "lib.h"
 #include "linux/errno.h"
 #include "linux/process.h"
+#include "linux/store.h"
 #include "mm.h"
 #include "rtc.h"
 
@@ -42,6 +43,7 @@ void vfs_hold(inode_t *inode) {
 
 static void free_if_unused(inode_t *inode) {
     if (inode->nlink || inode->refs) return;
+    if (inode->store_id) store_forget(inode);
     if (!inode->borrowed) kfree(inode->data);
     kfree(inode);
 }
@@ -166,6 +168,7 @@ int vfs_create(inode_t *dir, const char *name, uint32_t mode, inode_t **out) {
     inode_t *inode = new_inode(mode);
     if (inode_is(inode, S_IFDIR)) inode->nlink = 1;  // its own "."
     add_entry(dir, name, inode);
+    store_note_create(dir, name, inode);
     if (out) *out = inode;
     return 0;
 }
@@ -176,6 +179,7 @@ int vfs_symlink(inode_t *dir, const char *name, const char *target) {
     if (err) return err;
     link->size = link->capacity = strlen(target);
     link->data = memcpy(kmalloc(link->size + 1), target, link->size + 1);
+    store_note_write(link, 0, target, link->size);
     return 0;
 }
 
@@ -183,6 +187,7 @@ int vfs_link(inode_t *dir, const char *name, inode_t *inode) {
     if (inode_is(inode, S_IFDIR)) return -EPERM;
     if (vfs_find(dir, name)) return -EEXIST;
     add_entry(dir, name, inode);
+    store_note_link(dir, name, inode);
     return 0;
 }
 
@@ -198,6 +203,7 @@ int vfs_unlink(inode_t *dir, const char *name, bool directory) {
         return -EISDIR;
     }
     remove_entry(dir, name);
+    store_note_unlink(dir, name);
     free_if_unused(inode);
     return 0;
 }
@@ -223,6 +229,7 @@ int vfs_rename(inode_t *from_dir, const char *from, inode_t *to_dir, const char 
     remove_entry(from_dir, from);
     add_entry(to_dir, to, inode);
     inode->nlink--;
+    store_note_rename(from_dir, from, to_dir, to, inode);
     return 0;
 }
 
@@ -258,6 +265,7 @@ int64_t vfs_write(inode_t *file, uint64_t pos, const void *buf, uint64_t len) {
     memcpy(file->data + pos, buf, len);
     if (pos + len > file->size) file->size = pos + len;
     file->mtime = (int64_t)rtc_now();
+    store_note_write(file, pos, buf, len);
     return (int64_t)len;
 }
 
@@ -270,7 +278,27 @@ int vfs_truncate(inode_t *file, uint64_t size) {
     }
     file->size = size;
     file->mtime = (int64_t)rtc_now();
+    store_note_truncate(file);
     return 0;
+}
+
+void vfs_set_mode(inode_t *inode, uint32_t permissions) {
+    inode->mode = (inode->mode & S_IFMT) | (permissions & 07777);
+    store_note_attr(inode);
+}
+
+void vfs_set_mtime(inode_t *inode, int64_t mtime) {
+    inode->mtime = mtime;
+    store_note_attr(inode);
+}
+
+bool vfs_next(inode_t *dir, void **cursor, const char **name, inode_t **inode) {
+    struct dir_entry *e = *cursor ? ((struct dir_entry *)*cursor)->next : dir->entries;
+    if (!e) return false;
+    *cursor = e;
+    *name = e->name;
+    *inode = e->inode;
+    return true;
 }
 
 bool vfs_entry(inode_t *dir, uint64_t index, const char **name, inode_t **inode) {

@@ -63,6 +63,24 @@ uint64_t pmm_alloc(void) {
     return phys;
 }
 
+// Taken from memory that has never been handed out, where pages still lie
+// one after another.
+uint64_t pmm_alloc_contiguous(uint64_t count) {
+    for (;;) {
+        if (region >= boot_memmap->entry_count) panic("out of physical memory");
+        struct limine_memmap_entry *e = boot_memmap->entries[region];
+        uint64_t base = e->base < 0x100000 ? 0x100000 : e->base;
+        if (next_page < base) next_page = base;
+        if (region_usable(region) && next_page + count * PAGE_SIZE <= e->base + e->length) break;
+        region++;
+    }
+    uint64_t phys = next_page;
+    next_page += count * PAGE_SIZE;
+    memset(phys_to_virt(phys), 0, count * PAGE_SIZE);
+    used_pages += count;
+    return phys;
+}
+
 uint64_t pmm_total_kb(void) { return total_pages * (PAGE_SIZE / 1024); }
 uint64_t pmm_free_kb(void) { return (total_pages - used_pages) * (PAGE_SIZE / 1024); }
 

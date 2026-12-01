@@ -4,6 +4,7 @@
 #include "linux/errno.h"
 #include "linux/fs.h"
 #include "linux/process.h"
+#include "linux/store.h"
 #include "mm.h"
 #include "rtc.h"
 #include "serial.h"
@@ -50,6 +51,7 @@ enum {
     SYS_timerfd_settime = 286, SYS_timerfd_gettime = 287, SYS_eventfd2 = 290, SYS_epoll_create1 = 291,
     SYS_close_range = 436, SYS_epoll_pwait2 = 441, SYS_capget = 125, SYS_membarrier = 324, SYS_mlock = 149,
     SYS_inotify_init = 253, SYS_inotify_add_watch = 254, SYS_inotify_rm_watch = 255, SYS_inotify_init1 = 294,
+    SYS_sync = 162, SYS_syncfs = 306,
     SYS_fadvise64 = 221, SYS_copy_file_range = 326,
     SYS_preadv = 295, SYS_pwritev = 296, SYS_preadv2 = 327, SYS_pwritev2 = 328,
     SYS_socket = 41, SYS_connect = 42, SYS_accept = 43, SYS_sendto = 44, SYS_recvfrom = 45, SYS_sendmsg = 46,
@@ -248,8 +250,16 @@ void syscall_dispatch(struct user_regs *r) {
     case SYS_ioctl: ret = fs_ioctl(a, b, c); break;
     case SYS_umask: ret = fs_umask((uint32_t)a); break;
     // There is one user and nothing to flush to, so these have nothing to do.
-    case SYS_fchmod: case SYS_chown: case SYS_fchown: case SYS_lchown: case SYS_fchownat: case SYS_utimensat:
-    case SYS_fsync: case SYS_fdatasync: case SYS_flock: case SYS_setfsuid: case SYS_setfsgid:
+    case SYS_fchmod: ret = fs_fchmod(a, (uint32_t)b); break;
+    case SYS_utimensat: ret = fs_utimens((int)a, b, c, (int)d); break;
+    // What has been written is kept in memory and saved to the data disk a
+    // moment later; these ask for that now.
+    case SYS_fsync: case SYS_fdatasync: case SYS_sync: case SYS_syncfs:
+        store_flush();
+        ret = 0;
+        break;
+    case SYS_chown: case SYS_fchown: case SYS_lchown: case SYS_fchownat:
+    case SYS_flock: case SYS_setfsuid: case SYS_setfsgid:
         ret = 0;
         break;
     case SYS_sendfile: case SYS_copy_file_range: ret = -ENOSYS; break;  // optional; programs fall back to read and write

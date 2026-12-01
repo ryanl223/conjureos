@@ -70,6 +70,8 @@ int64_t fs_rename(int64_t from_dirfd, uint64_t from, int64_t to_dirfd, uint64_t 
 int64_t fs_symlink(uint64_t target, int64_t dirfd, uint64_t path);
 int64_t fs_link(int64_t from_dirfd, uint64_t from, int64_t to_dirfd, uint64_t to);
 int64_t fs_chmod(int64_t dirfd, uint64_t path, uint32_t mode);
+int64_t fs_fchmod(uint64_t fd, uint32_t mode);
+int64_t fs_utimens(int64_t dirfd, uint64_t path, uint64_t times, int flags);
 int64_t fs_truncate(uint64_t path, uint64_t size);
 int64_t fs_ftruncate(uint64_t fd, uint64_t size);
 int64_t fs_fallocate(uint64_t fd, int mode, uint64_t offset, uint64_t len);

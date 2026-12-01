@@ -64,7 +64,8 @@ What works today:
   clients.
 - Claude Code (a 400 MB program built on the Bun runtime) starts when
   added to the image: `--version`, `--help`, and the interactive first-run
-  screens, with colour, the keyboard and its connectivity check working.
+  screens up to the choice of how to sign in, with colour, the keyboard and
+  its connectivity check working, and its settings kept across reboots.
   Signing in and holding a session have not been tried yet.
 - Dynamic linking: programs that use shared libraries are started through
   the real Linux dynamic linker, with the libraries coming from a root
@@ -79,6 +80,11 @@ What works today:
 - A filesystem in memory, with the usual `/bin`, `/dev`, `/etc`, `/proc`
   and `/tmp`, shared by Linux programs and the Python prompt (`open()` works
   as in Python). The files from the boot volume appear under `/boot`.
+- Storage that survives a reboot, in the virtual machine: `/root` and
+  `/home` are also written to a data disk (a virtio disk driver, and a
+  checksummed log of changes that is replayed at boot and rewrites itself
+  when it has grown long). A log cut short by a power failure loses only
+  what had not been written yet.
 - Two small games: **Ember** (in C) and **Rain** (in Python).
 
 Known gaps:
@@ -96,9 +102,10 @@ Known gaps:
   a bad pointer passed to a system call ends the program instead of returning
   an error. Linux programs run only while `conjure.exec` is waiting: when
   the program it started exits, any others left behind are ended too.
-- No sound and no storage: the filesystem lives in memory, so anything
-  written to it is gone at power-off. That includes a sign-in to Claude
-  Code, which would have to be repeated at every boot.
+- No sound. Storage works only on the virtual machine's disk: there is no
+  NVMe or USB storage driver yet, so on real hardware nothing would be
+  saved. Only `/root` and `/home` are kept, and everything in them is also
+  held in memory.
 - The only network card supported is the emulated one. There is no driver yet
   for the Realtek and Wi-Fi hardware on the target board, so on real hardware
   there would be no network.
@@ -123,6 +130,12 @@ MicroPython, lwIP, Mbed TLS and GNU Unifont (each checked against a SHA-256), pa
 everything into a disk image and boots it in QEMU with a USB keyboard, a
 network card and 2 GB of memory. It needs KVM. The firmware paths in the `Makefile`
 (`OVMF_CODE`, `OVMF_VARS`) are the Debian ones; override them elsewhere.
+
+The first run also makes `local/data.img`, an (initially empty) 8 GB data
+disk on which `/root` and `/home` are kept between runs. It is a sparse
+file, taking only the room that has been written to; delete it to start
+afresh. Changes reach it within a second, or at once when a program asks
+(`sync`, `fsync`).
 
 To put the keyboard behind a hub:
 
@@ -248,7 +261,7 @@ make run ROOT_MAPS="$(readlink -f "$(command -v claude)")=/usr/bin/claude" QEMU_
 ```
 
 Only the program is copied; settings and sign-in from the build machine
-are not.
+are not. What Claude Code saves under `/root` stays on the data disk.
 
 The image is loaded into memory whole at boot, so it counts against the
 machine's memory.
@@ -292,8 +305,9 @@ are there for anything lower-level.
 | `kernel/src/` | Boot, log, memory, PCI, timing, clock, input, console, graphics |
 | `kernel/src/usb/` | xHCI controller, hub and keyboard drivers |
 | `kernel/src/net/` | Network card driver |
+| `kernel/src/block/` | Disks: the block-device interface and the virtio disk driver |
 | `kernel/src/arch/` | Segments, the timer interrupt, and the entry to and exit from user mode |
-| `kernel/src/linux/` | Linux compatibility: processes, threads and the scheduler, the program loader, system calls, signals, futexes, the terminal, the filesystem, event queues and sockets |
+| `kernel/src/linux/` | Linux compatibility: processes, threads and the scheduler, the program loader, system calls, signals, futexes, the terminal, the filesystem and what of it is kept on disk, event queues and sockets |
 | `kernel/src/game/` | Ember |
 | `user/` | Linux test programs |
 | `python/` | The MicroPython port: configuration, glue for the console, network and TLS, the `conjure` module, and the kernel's TCP and UDP endpoints (`ksock.c`, built with the network stack) |
@@ -302,6 +316,7 @@ are there for anything lower-level.
 | `tools/mkimage.py` | Packs the boot files into a FAT32 disk image |
 | `tools/mkroot.py` | Packs programs and libraries from the build machine into the root filesystem image |
 | `tools/mkfont.py` | Converts GNU Unifont into the console's font file |
+| `tools/mkdata.py` | Makes an empty data disk |
 | `third_party/limine/` | The Limine boot protocol header |
 
 ## Roadmap
@@ -316,14 +331,16 @@ ConjureOS itself:
    pipes and signals. The milestone is an interactive shell.~~ Done.
 4. ~~Dynamic linking, threads, event polling and sockets. The milestones are
    Python, then Node or Bun.~~ Done: CPython and Node.js run.
-5. A fuller terminal (colour, cursor movement, a Unicode font) and storage
-   that survives a reboot. The terminal is done; storage is next.
-6. Claude Code. It starts and its first-run screens work; signing in and a
-   real session come next, and want storage so that the sign-in lasts.
+5. ~~A fuller terminal (colour, cursor movement, a Unicode font) and storage
+   that survives a reboot.~~ Done, with storage so far only on the virtual
+   machine's disk.
+6. Claude Code. It starts, its first-run screens work and its settings
+   last; signing in and a real session come next.
 
 Alongside it:
 
-- First boot on real hardware, and a network driver for the real board.
+- First boot on real hardware, and network and storage drivers for the
+  real board.
 - A native driver for a modern Radeon card: a long shot, and a long way off.
 
 ## Licence

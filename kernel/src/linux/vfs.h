@@ -28,8 +28,10 @@ typedef struct inode {
     bool borrowed;   // data belongs to someone else (a boot file): copy before changing
     int dev;         // which device, for character devices
     int64_t mtime;
-    struct inode *parent;       // directories only
+    struct inode *parent;       // the directory it is in (for a file with several names, the first)
     struct dir_entry *entries;  // directories only
+    uint64_t store_id;          // its number on the data disk, if it is kept there (store.c)
+    uint32_t store_mark;
 } inode_t;
 
 static inline bool inode_is(const inode_t *i, uint32_t type) { return (i->mode & S_IFMT) == type; }
@@ -58,6 +60,14 @@ int vfs_truncate(inode_t *file, uint64_t size);
 
 // Entries of a directory by position: 0 is ".", 1 is "..", then the rest.
 bool vfs_entry(inode_t *dir, uint64_t index, const char **name, inode_t **inode);
+
+// The same without "." and "..", one after another: start with *cursor
+// NULL and call until it returns false. The directory must not change
+// meanwhile.
+bool vfs_next(inode_t *dir, void **cursor, const char **name, inode_t **inode);
+
+void vfs_set_mode(inode_t *inode, uint32_t permissions);
+void vfs_set_mtime(inode_t *inode, int64_t mtime);
 
 // Writes the absolute path of a directory, or of a file by the name it was
 // first given, into buf. Returns its length including the terminator,

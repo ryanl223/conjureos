@@ -1,4 +1,5 @@
 #include "arch/gdt.h"
+#include "block/block.h"
 #include "boot.h"
 #include "cpu.h"
 #include "fbcon.h"
@@ -7,6 +8,7 @@
 #include "idt.h"
 #include "lib.h"
 #include "linux/process.h"
+#include "linux/store.h"
 #include "linux/vfs.h"
 #include "mm.h"
 #include "net/nic.h"
@@ -39,6 +41,8 @@ void kmain(void) {
     vfs_init();
     linux_init();
     pci_init();
+    virtio_blk_init();
+    store_init();
 
     int usb_controllers = 0;
     for (int i = 0; i < pci_count(); i++) {

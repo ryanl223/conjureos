@@ -8,6 +8,7 @@
 #include "linux/errno.h"
 #include "linux/process.h"
 #include "mm.h"
+#include "rtc.h"
 
 #define PATH_MAX 4096
 #define AT_FDCWD (-100)
@@ -687,7 +688,38 @@ int64_t fs_chmod(int64_t dirfd, uint64_t path, uint32_t mode) {
     inode_t *inode;
     int err = resolve(dirfd, path, true, &inode);
     if (err) return err;
-    inode->mode = (inode->mode & S_IFMT) | (mode & 07777);
+    vfs_set_mode(inode, mode);
+    return 0;
+}
+
+int64_t fs_fchmod(uint64_t fd, uint32_t mode) {
+    open_file_t *f = file_of(fd);
+    if (!f) return -EBADF;
+    if (!f->ops && !f->pipe) vfs_set_mode(f->inode, mode);
+    return 0;
+}
+
+// Sets a file's modification time (utimensat, and futimens when there is
+// no path). times points at two timespecs, access then modification, of
+// which only the second is kept; NULL means now.
+int64_t fs_utimens(int64_t dirfd, uint64_t path, uint64_t times, int flags) {
+    inode_t *inode;
+    if (path) {
+        int err = resolve(dirfd, path, !(flags & AT_SYMLINK_NOFOLLOW), &inode);
+        if (err) return err;
+    } else {
+        open_file_t *f = dirfd >= 0 ? file_of((uint64_t)dirfd) : NULL;
+        if (!f) return -EBADF;
+        inode = f->inode;
+    }
+    int64_t when = (int64_t)rtc_now();
+    if (times) {
+        if (!user_ok(times, 32)) return -EFAULT;
+        const int64_t *t = (const int64_t *)times;
+        if (t[3] == 0x3ffffffe) return 0;        // UTIME_OMIT: leave it alone
+        if (t[3] != 0x3fffffff) when = t[2];     // unless UTIME_NOW
+    }
+    vfs_set_mtime(inode, when);
     return 0;
 }
 

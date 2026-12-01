@@ -9,6 +9,7 @@
 #include "lib.h"
 #include "linux/errno.h"
 #include "linux/fs.h"
+#include "linux/store.h"
 #include "mm.h"
 #include "poll.h"
 #include "time.h"
@@ -1109,6 +1110,7 @@ int linux_run(const char *name, int argc, const char *const argv[]) {
         int wait_status = schedule_until_exit();
         apic_timer_stop();
         console_escape_key(false);
+        store_flush();
         tty_reset(0);
         fbcon_reset_modes();
         if ((wait_status & 0x7f) == 2) kputc('\n');  // ended by Ctrl-C: leave the "^C" on a line of its own

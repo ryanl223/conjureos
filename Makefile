@@ -51,6 +51,11 @@ PYLIB  := $(BUILD)/python/libmicropython.a
 SCRIPTS := $(wildcard python/scripts/*.py)
 CA_BUNDLE := /etc/ssl/certs/ca-certificates.crt
 
+# Where /root and /home are kept between runs. It lives outside build/ so
+# that cleaning up does not take your files with it; delete it to start
+# afresh.
+DATA_DISK := local/data.img
+
 OVMF_CODE := /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS := /usr/share/OVMF/OVMF_VARS_4M.fd
 
@@ -74,7 +79,8 @@ OBJS := $(patsubst %,$(BUILD)/obj/%.o,$(basename $(SRCS)))
 QEMU_FLAGS := -M q35,i8042=off -enable-kvm -cpu host -m 2048 \
     -drive if=pflash,unit=0,format=raw,readonly=on,file=$(OVMF_CODE) \
     -drive if=pflash,unit=1,format=raw,file=$(BUILD)/ovmf_vars.fd \
-    -drive if=none,id=disk,format=raw,file=$(IMAGE) -device virtio-blk-pci,drive=disk \
+    -drive if=none,id=disk,format=raw,file=$(IMAGE) -device virtio-blk-pci,drive=disk,bootindex=0 \
+    -drive if=none,id=data,format=raw,file=$(DATA_DISK) -device virtio-blk-pci,drive=data \
     -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 \
     -netdev user,id=net0 -device e1000,netdev=net0 \
     -serial stdio
@@ -147,8 +153,12 @@ all: $(IMAGE)
 $(IMAGE): $(ESP_FILES) remove-stale-key tools/mkimage.py
 	python3 tools/mkimage.py $(ESP) $@
 
-run: all $(BUILD)/ovmf_vars.fd
+run: all $(BUILD)/ovmf_vars.fd $(DATA_DISK)
 	$(QEMU) $(QEMU_FLAGS) $(QEMU_EXTRA)
+
+$(DATA_DISK):
+	@mkdir -p $(dir $@)
+	python3 tools/mkdata.py $@
 
 $(BUILD)/obj/%.o: %.c Makefile
 	@mkdir -p $(dir $@)

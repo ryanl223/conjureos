@@ -7,6 +7,7 @@ void mm_init(void);
 
 // One zeroed 4 KiB page of physical memory. Panics when memory runs out.
 uint64_t pmm_alloc(void);
+uint64_t pmm_alloc_contiguous(uint64_t count);  // that many pages in a row, zeroed; for devices that need it. Never freed.
 void pmm_free(uint64_t phys);
 uint64_t pmm_total_kb(void);
 uint64_t pmm_free_kb(void);
