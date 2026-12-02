@@ -12,6 +12,8 @@
 #define S_IFREG 0100000
 #define S_IFDIR 0040000
 #define S_IFCHR 0020000
+#define S_IFIFO  0010000
+#define S_IFSOCK 0140000
 
 enum { DEV_NULL = 1, DEV_ZERO, DEV_FULL, DEV_RANDOM, DEV_TTY, DEV_CONTROL, DEV_TTY1 = 16 };  // DEV_TTY1 and up: /dev/tty1, /dev/tty2, ...
 
@@ -30,6 +32,8 @@ typedef struct inode {
     int64_t mtime;
     struct inode *parent;       // the directory it is in (for a file with several names, the first)
     struct dir_entry *entries;  // directories only
+    void *fifo;                 // a named pipe: the pipe behind the name, while anyone has it open (fs.c)
+    void *listener;             // a socket's name: the socket listening there, while it does (socket.c)
     uint64_t store_id;          // its number on the data disk, if it is kept there (store.c)
     uint32_t store_mark;
 } inode_t;

@@ -22,7 +22,7 @@
 #define OPOST  0x1
 #define ONLCR  0x4
 
-enum { VINTR, VQUIT, VERASE, VKILL, VEOF, VTIME, VMIN };  // indexes into cc
+enum { VINTR, VQUIT, VERASE, VKILL, VEOF, VTIME, VMIN, VSWTC, VSTART, VSTOP, VSUSP };  // indexes into cc
 
 #define EOF_MARK 0x04  // ends a line in the queue without being part of it
 
@@ -58,7 +58,7 @@ void tty_reset(int console, int pgid) {
     struct tty *tty = &ttys[console];
     tty->tio = (struct termios){
         .iflag = ICRNL, .oflag = 0x5, .cflag = 0xbf, .lflag = 0x8a3b,
-        .cc = {[VINTR] = 3, [VQUIT] = 28, [VERASE] = 127, [VKILL] = 21, [VEOF] = 4, [VMIN] = 1},
+        .cc = {[VINTR] = 3, [VQUIT] = 28, [VERASE] = 127, [VKILL] = 21, [VEOF] = 4, [VMIN] = 1, [VSTART] = 17, [VSTOP] = 19, [VSUSP] = 26},
         .ispeed = 38400, .ospeed = 38400,
     };
     tty->foreground = pgid;
@@ -103,7 +103,7 @@ static void input(int console, int c) {
     }
     if (c == '\r' && (tty->tio.iflag & ICRNL)) c = '\n';
     if (tty->tio.lflag & ISIG) {
-        int sig = c == tty->tio.cc[VINTR] ? SIGINT : c == tty->tio.cc[VQUIT] ? SIGQUIT : 0;
+        int sig = c == tty->tio.cc[VINTR] ? SIGINT : c == tty->tio.cc[VQUIT] ? SIGQUIT : c == tty->tio.cc[VSUSP] ? 20 : 0;  // 20: SIGTSTP
         if (sig) {
             echo(console, (char)c);
             tty->edit_len = 0;
@@ -173,6 +173,10 @@ void tty_resized(void) {
         if (ttys[i].foreground) signal_send_group(ttys[i].foreground, 28);  // SIGWINCH
 }
 
+int tty_foreground(int console) {
+    return ttys[console].foreground;
+}
+
 // Does a Linux program have this terminal?
 bool tty_owned(int console) {
     return ttys[console].foreground != 0;
@@ -207,6 +211,18 @@ bool tty_readable(int console) {
 int64_t tty_read(int console, void *buf, uint64_t len) {
     struct tty *tty = &ttys[console];
     tty_poll();
+    // Typing is for the job in front. One in the background that reads is
+    // stopped until it is brought forward; a program of some other session
+    // (one that has cut itself loose from the terminal) is refused.
+    if (tty->foreground && current->pgid != tty->foreground) {
+        const process_t *front = process_find(tty->foreground);
+        if (front && front->sid != current->sid) return -EIO;
+        if (front) {
+            if (!signal_would_stop(current, 21)) return -EIO;  // SIGTTIN
+            signal_send_group(current->pgid, 21);
+            return -ERESTARTSYS;
+        }
+    }
     if (!tty_readable(console)) {
         if (!(tty->tio.lflag & ICANON) && tty->tio.cc[VMIN] == 0) return 0;  // asked not to wait
         process_block(WAIT_TTY);
@@ -292,6 +308,7 @@ int64_t tty_ioctl(int console, uint64_t request, uint64_t arg) {
     case 0x540e:  // TIOCSCTTY
     case 0x5414:  // TIOCSWINSZ: the screen is the size it is
         return 0;
+    case 0x540a: return 0;  // TCXONC: holding output back and letting it go, which nothing here does
     case 0x540b:  // TCFLSH: drop unread input
         tty->q_head = tty->q_len = tty->lines = tty->edit_len = 0;
         return 0;
@@ -299,6 +316,9 @@ int64_t tty_ioctl(int console, uint64_t request, uint64_t arg) {
     if (request == 0x80045430) return -ENOTTY;  // TIOCGPTN: "which pseudo-terminal is this?" It is not one.
     // Reported once each, to show what is still missing.
     static uint64_t seen[8];
+    // Requests meant for a PC's own console (its keyboard mode, its virtual
+    // terminals) are asked on the off chance: "not that kind of terminal".
+    if ((request >> 8) == 0x4b || (request >> 8) == 0x56) return -ENOTTY;
     for (int i = 0; i < 8; i++) {
         if (seen[i] == request) break;
         if (!seen[i]) {

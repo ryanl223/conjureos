@@ -10,11 +10,14 @@
 //
 //   internet sockets (AF_INET), TCP and UDP, carried by the network stack
 //   through net/ksock.h;
-//   local pairs (AF_UNIX from socketpair), two connected ends that programs
-//   use like a two-way pipe, mostly to talk to the children they start.
+//   local sockets (AF_UNIX): two connected ends that programs use like a
+//   two-way pipe. They come as a pair from socketpair, mostly for talking
+//   to a child, or by one program listening at a name (a file, or a name in
+//   the "abstract" space that starts with a zero byte) and others
+//   connecting to it.
 //
-// IPv6, raw sockets and local sockets with names in the filesystem are not
-// here yet.
+// IPv6, raw sockets, local datagram sockets addressed by name, and passing
+// descriptors over a local socket are not here yet.
 
 #define AF_UNIX  1
 #define AF_INET  2
@@ -24,7 +27,6 @@
 #define MSG_DONTWAIT  0x40
 #define MSG_NOSIGNAL  0x4000
 #define O_NONBLOCK    0x800
-#define S_IFSOCK      0140000
 #define SIGPIPE       13
 
 enum { POLLIN = 1, POLLOUT = 4, POLLERR = 8, POLLHUP = 16 };
@@ -69,13 +71,26 @@ static int64_t broken_pipe(int flags) {
 
 #define LOCAL_BUFFER (256 * 1024)
 
+#define LOCAL_WAITING 32
+
 struct local {
     struct local *peer;  // NULL once the other end has closed, or if never connected
     uint8_t *data;       // what the other end has written and this end not yet read
     uint32_t head, len;
     bool write_closed;
     uint32_t activity;
+    // One that others connect to: the file that is its name (or its name
+    // in the abstract space), whether it is listening yet, and the far ends
+    // of connections made to it that it has not accepted.
+    inode_t *name;
+    char abstract[108];
+    uint32_t abstract_len;
+    bool listening;
+    struct local *waiting[LOCAL_WAITING];
+    unsigned nwaiting;
 };
+
+static struct local *abstract_names[16];  // the sockets bound in the abstract space
 
 static int64_t local_read(open_file_t *f, void *buf, uint64_t len) {
     struct local *s = f->object;
@@ -108,19 +123,33 @@ static int64_t local_write(open_file_t *f, const void *buf, uint64_t len) {
 
 static int local_poll(open_file_t *f) {
     struct local *s = f->object;
+    if (s->listening) return s->nwaiting ? POLLIN : 0;
     if (!s->data) return POLLOUT | POLLHUP;
     return (s->len || !s->peer || s->peer->write_closed ? POLLIN : 0) | (s->peer && s->peer->len < LOCAL_BUFFER ? POLLOUT : 0) |
            (s->peer ? 0 : POLLHUP);
 }
 
-static void local_close(open_file_t *f) {
-    struct local *s = f->object;
+static void local_free(struct local *s) {
     if (s->peer) {
         s->peer->peer = NULL;
         s->peer->activity++;
     }
     kfree(s->data);
     kfree(s);
+}
+
+static void local_close(open_file_t *f) {
+    struct local *s = f->object;
+    // Whoever connected and was never accepted finds the line dead. The
+    // name stays in the filesystem, as it does on Linux, until removed.
+    for (unsigned i = 0; i < s->nwaiting; i++) local_free(s->waiting[i]);
+    if (s->name) {
+        s->name->listener = NULL;
+        vfs_release(s->name);
+    }
+    for (unsigned i = 0; i < sizeof abstract_names / sizeof abstract_names[0]; i++)
+        if (abstract_names[i] == s) abstract_names[i] = NULL;
+    local_free(s);
 }
 
 static int64_t local_ioctl(open_file_t *f, uint64_t request, uint64_t arg) {
@@ -144,6 +173,93 @@ static int64_t local_new(struct local **out, int flags, bool connected) {
     }
     fs_file((uint64_t)fd)->activity = &s->activity;
     *out = s;
+    return fd;
+}
+
+// A local address: the family, then up to 108 bytes of name. A name that
+// starts with a zero byte is in the abstract space, and all its bytes
+// count; any other is a path. Returns its length, or -errno.
+static int local_address(uint64_t addr, uint64_t len, char name[109]) {
+    if (len < 3 || len > 110 || !user_ok(addr, len)) return -EINVAL;
+    if (*(const uint16_t *)addr != AF_UNIX) return -EAFNOSUPPORT;
+    uint32_t n = (uint32_t)len - 2;
+    memcpy(name, (const char *)addr + 2, n);
+    name[n] = '\0';
+    return name[0] ? (int)strlen(name) : (int)n;
+}
+
+static struct local **abstract_find(const char *name, uint32_t len) {
+    for (unsigned i = 0; i < sizeof abstract_names / sizeof abstract_names[0]; i++)
+        if (abstract_names[i] && abstract_names[i]->abstract_len == len && memcmp(abstract_names[i]->abstract, name, len) == 0)
+            return &abstract_names[i];
+    return NULL;
+}
+
+static int64_t local_bind(struct local *s, uint64_t addr, uint64_t len) {
+    char name[109];
+    int n = local_address(addr, len, name);
+    if (n < 0) return n;
+    if (s->name || s->abstract_len || s->data) return -EINVAL;  // it has a name already, or is one end of a pair
+    if (!name[0]) {
+        if (abstract_find(name, (uint32_t)n)) return -EADDRINUSE;
+        for (unsigned i = 0; i < sizeof abstract_names / sizeof abstract_names[0]; i++) {
+            if (abstract_names[i]) continue;
+            memcpy(s->abstract, name, (size_t)n);
+            s->abstract_len = (uint32_t)n;
+            abstract_names[i] = s;
+            return 0;
+        }
+        return -ENOBUFS;
+    }
+    inode_t *dir, *node;
+    char leaf[256];
+    int err = vfs_lookup_parent(current->files->cwd, name, &dir, leaf);
+    if (!err) err = vfs_create(dir, leaf, S_IFSOCK | (0777 & ~current->files->umask), &node);
+    if (err) return err == -EEXIST ? -EADDRINUSE : err;
+    node->listener = s;
+    vfs_hold(node);
+    s->name = node;
+    return 0;
+}
+
+static int64_t local_connect(struct local *s, uint64_t addr, uint64_t len) {
+    char name[109];
+    int n = local_address(addr, len, name);
+    if (n < 0) return n;
+    if (s->data || s->listening) return -EISCONN;
+    struct local *to = NULL;
+    if (!name[0]) {
+        struct local **found = abstract_find(name, (uint32_t)n);
+        to = found ? *found : NULL;
+    } else {
+        inode_t *node;
+        int err = vfs_lookup(current->files->cwd, name, true, &node);
+        if (err) return err;
+        if (inode_is(node, S_IFSOCK)) to = node->listener;
+    }
+    if (!to || !to->listening) return -ECONNREFUSED;  // nobody is listening there (any more)
+    if (to->nwaiting == LOCAL_WAITING) return -EAGAIN;
+    // The connection is made here and now: its far end waits to be accepted.
+    struct local *far = kzalloc(sizeof *far);
+    far->data = kmalloc(LOCAL_BUFFER);
+    s->data = kmalloc(LOCAL_BUFFER);
+    s->peer = far;
+    far->peer = s;
+    to->waiting[to->nwaiting++] = far;
+    to->activity++;
+    s->activity++;
+    return 0;
+}
+
+static int64_t local_accept(open_file_t *f, struct local *s, int flags) {
+    if (!s->listening) return -EINVAL;
+    if (!s->nwaiting) return or_wait(f, 0, -EAGAIN);
+    struct local *far = s->waiting[0];
+    int64_t fd = fs_install(&local_ops, far, S_IFSOCK | 0777, flags & (SOCK_NONBLOCK | SOCK_CLOEXEC));
+    if (fd < 0) return fd;
+    fs_file((uint64_t)fd)->activity = &far->activity;
+    s->nwaiting--;
+    memmove(s->waiting, s->waiting + 1, s->nwaiting * sizeof s->waiting[0]);
     return fd;
 }
 
@@ -286,7 +402,7 @@ int64_t socket_pair(int domain, int type, int protocol, uint64_t out) {
 
 int64_t socket_connect(uint64_t fd, uint64_t addr, uint64_t len) {
     SOCKET_OR_FAIL(fd);
-    if (l) return -ENOENT;  // there are no named local sockets to connect to
+    if (l) return local_connect(l, addr, len);
     if (!s->connect_started) {
         uint32_t ip;
         uint16_t port;
@@ -304,7 +420,7 @@ int64_t socket_connect(uint64_t fd, uint64_t addr, uint64_t len) {
 
 int64_t socket_bind(uint64_t fd, uint64_t addr, uint64_t len) {
     SOCKET_OR_FAIL(fd);
-    if (l) return -EADDRNOTAVAIL;
+    if (l) return local_bind(l, addr, len);
     uint32_t ip;
     uint16_t port;
     int err = address_in(addr, len, &ip, &port);
@@ -313,13 +429,21 @@ int64_t socket_bind(uint64_t fd, uint64_t addr, uint64_t len) {
 
 int64_t socket_listen(uint64_t fd, int backlog) {
     SOCKET_OR_FAIL(fd);
-    if (l) return -EOPNOTSUPP;
+    if (l) {
+        if (l->data || (!l->name && !l->abstract_len)) return -EINVAL;  // connected already, or with no name to be found by
+        l->listening = true;
+        return 0;
+    }
     return NET(ksock_listen(s->k, backlog));
 }
 
 int64_t socket_accept(uint64_t fd, uint64_t addr, uint64_t len_ptr, int flags) {
     SOCKET_OR_FAIL(fd);
-    if (l) return -EOPNOTSUPP;
+    if (l) {
+        int64_t accepted = local_accept(f, l, flags);
+        if (accepted >= 0) address_out(addr, len_ptr, AF_UNIX, 0, 0);
+        return accepted;
+    }
     ksock_t *k = NET(ksock_accept(s->k));
     if (!k) return or_wait(f, 0, -EAGAIN);
     uint32_t ip;

@@ -32,6 +32,7 @@ bool consoles_linux_focused(void);
 //   text-size WxH      the size of a character in pixels, one of those
 //                      /proc/conjure lists, or "auto" for what suits the screen
 //   time-zone NAME     as under /usr/share/zoneinfo: "Europe/Lisbon"
+//   trace on | off     log every system call programs make to the serial port
 // Lines of the same form in /root/.config/conjure/settings are carried out
 // at start-up.
 int64_t consoles_control(const char *text, uint64_t len);

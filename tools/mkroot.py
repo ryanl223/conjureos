@@ -35,6 +35,7 @@ class Image:
     def __init__(self, excludes):
         self.entries = {}  # image path -> (mode, source path or bytes, size, mtime)
         self.excludes = excludes
+        self.same_file = {}  # (device, inode) of files with several names: the name they are read by
         self.ldd_done = set()
 
     def add_dirs(self, path):
@@ -70,6 +71,10 @@ class Image:
         if not stat.S_ISREG(st.st_mode) or dst in self.entries:
             return
         self.add_dirs(dst)
+        # One file under several names (a program that is many commands,
+        # say) is a file under each of them, but its contents go in once.
+        if st.st_nlink > 1:
+            src = self.same_file.setdefault((st.st_dev, st.st_ino), src)
         self.entries[dst] = (stat.S_IFREG | (st.st_mode & 0o777), src, st.st_size, int(st.st_mtime))
         if deps:
             self.add_libraries(src)
@@ -131,12 +136,16 @@ class Image:
             name_offsets.append(header_size + len(blob))
             blob += name.encode() + b"\0"
         position = -(-(header_size + len(blob)) // PAGE) * PAGE
-        table, placements = bytearray(), []
+        table, placements, placed = bytearray(), [], {}
         for name, name_offset in zip(names, name_offsets):
             mode, source, size, mtime = self.entries[name]
-            table += struct.pack("<IIQQQ", mode, name_offset, position if size else 0, size, mtime)
-            if size:
+            shared = isinstance(source, str) and source in placed
+            where = placed[source] if shared else position
+            table += struct.pack("<IIQQQ", mode, name_offset, where if size else 0, size, mtime)
+            if size and not shared:
                 placements.append((position, source, size))
+                if isinstance(source, str):
+                    placed[source] = position
                 position += -(-size // PAGE) * PAGE
         with open(out, "wb") as f:
             f.write(b"CONJROOT" + struct.pack("<II", 1, len(names)) + table + blob)

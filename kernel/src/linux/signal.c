@@ -9,6 +9,8 @@
 #define SIGINT  2
 #define SIGKILL 9
 #define SIGSEGV 11
+#define SIGCHLD 17
+#define SIGCONT 18
 #define SIGSTOP 19
 
 #define SIG_DFL 0
@@ -21,16 +23,50 @@
 #define BIT(sig) (1ULL << ((sig) - 1))
 #define UNBLOCKABLE (BIT(SIGKILL) | BIT(SIGSTOP))
 
-// Signals whose default is to be ignored, and (for now) those whose default
-// would be to stop the process.
+// Signals whose default is to be ignored: a child's news, being continued,
+// urgent data, a change in the terminal's size.
 static bool default_ignored(int sig) {
-    return sig == 17 || sig == 18 || sig == 23 || sig == 28 || (sig >= 19 && sig <= 22);
+    return sig == SIGCHLD || sig == SIGCONT || sig == 23 || sig == 28;
+}
+
+// And those whose default is to stop the process: SIGSTOP, the terminal's
+// Ctrl-Z, and reading from or writing to the terminal from the background.
+static bool stops(int sig) {
+    return sig >= SIGSTOP && sig <= 22;
+}
+#define STOPPERS (BIT(19) | BIT(20) | BIT(21) | BIT(22))
+
+// Is there anyone to notice a process stopping and set it going again? Its
+// parent, if that is in the same session (a shell, of its job). Without
+// one a stop would be for ever, so there is none.
+static bool can_be_stopped(const process_t *p) {
+    const process_t *parent = p->ppid ? process_find(p->ppid) : NULL;
+    return parent && parent->sid == p->sid;
+}
+
+bool signal_would_stop(const process_t *p, int sig) {
+    return stops(sig) && can_be_stopped(p) && (sig == SIGSTOP || (p->sighand->actions[sig].handler == SIG_DFL && !(p->blocked & BIT(sig))));
 }
 
 void signal_send_thread(process_t *t, int sig) {
     if (!t || !process_alive(t) || sig < 1 || sig > NSIG) return;
+    // Being continued or killed takes effect as it is sent, since a stopped
+    // process is not there to receive anything; and continuing cancels any
+    // stop on its way, as stopping does any continuing.
+    if (sig == SIGCONT || sig == SIGKILL) {
+        if (process_stopped(t)) process_continue(t, sig == SIGCONT);
+        if (sig == SIGCONT)
+            for (process_t *q = process_first(); q; q = q->next)
+                if (q->tgid == t->tgid) q->pending &= ~STOPPERS;
+    } else if (stops(sig)) {
+        for (process_t *q = process_first(); q; q = q->next)
+            if (q->tgid == t->tgid) q->pending &= ~BIT(SIGCONT);
+    }
+    // A signal that would be ignored is dropped here, unless it is blocked:
+    // then it waits, for a program may be collecting it with sigtimedwait.
     uint64_t handler = t->sighand->actions[sig].handler;
-    if (sig != SIGKILL && (handler == SIG_IGN || (handler == SIG_DFL && default_ignored(sig)))) return;
+    bool ignored = handler == SIG_IGN || (handler == SIG_DFL && default_ignored(sig));
+    if (sig != SIGKILL && ignored && !(t->blocked & BIT(sig))) return;
     t->pending |= BIT(sig);
 }
 
@@ -136,6 +172,11 @@ bool signal_deliver(process_t *p) {
         p->pending &= ~BIT(sig);
         struct sigaction_k action = p->sighand->actions[sig];
         if (sig != SIGKILL && (action.handler == SIG_IGN || (action.handler == SIG_DFL && default_ignored(sig)))) continue;
+        if (stops(sig) && (sig == SIGSTOP || action.handler == SIG_DFL)) {
+            if (!can_be_stopped(p)) continue;
+            process_stop(p, sig);
+            return false;  // not to run until it is continued
+        }
         if (sig == SIGKILL || action.handler == SIG_DFL) {
             process_end(p, sig);
             return false;
@@ -238,6 +279,27 @@ int64_t signal_suspend(uint64_t mask) {
     current->blocked = *(const uint64_t *)mask & ~UNBLOCKABLE;
     process_block(WAIT_SIGNAL);
     return -ERESTARTSYS;
+}
+
+// Waits for one of a set of signals, which the caller has normally blocked,
+// and takes it without any handler running. Returns the signal, or -EAGAIN
+// when the time is up.
+int64_t signal_timedwait(uint64_t set, uint64_t info, int64_t timeout_us) {
+    if (!process_range_ok(current, set, 8, false) || (info && !process_range_ok(current, info, 128, true))) return -EFAULT;
+    uint64_t have = current->pending & *(const uint64_t *)set & ~UNBLOCKABLE;
+    if (have) {
+        int sig = __builtin_ctzll(have) + 1;
+        current->pending &= ~BIT(sig);
+        current->timeout_at = 0;
+        if (info) {
+            memset((void *)info, 0, 128);
+            memcpy((void *)info, &sig, 4);
+        }
+        return sig;
+    }
+    if (timeout_us == 0) return -EAGAIN;
+    int64_t waited = process_wait_retry(timeout_us);
+    return waited == 0 ? -EAGAIN : waited;
 }
 
 int64_t signal_kill(int64_t pid, int sig) {

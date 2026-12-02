@@ -131,7 +131,8 @@ endif
 # The root filesystem image: dynamically linked programs from the build
 # machine, with the shared libraries they need, at the paths they have here.
 # By default that is the C library (for the dynamically linked test
-# programs) and, if installed, bash, less and Python with its standard library.
+# programs) and, if installed, bash, less, the everyday commands and Python
+# with its standard library.
 # With Claude Code comes git, which it uses constantly. Add more
 # programs with ROOT_PROGRAMS="/usr/bin/foo /usr/bin/bar", whole directories
 # with ROOT_TREES="/usr/share/foo", and files under another name with
@@ -142,6 +143,14 @@ HOST_PYTHON   := $(shell command -v python3 2>/dev/null)
 PYTHON_STDLIB := $(if $(HOST_PYTHON),$(shell python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))'))
 ROOT_PROGRAMS ?=
 HOST_BASH     := $(wildcard /usr/bin/bash /usr/bin/less)
+# The everyday commands, as many of them as the build machine has. Without
+# them (HOST_TOOLS=) busybox, if the boot volume has it, stands in for the
+# commonest.
+HOST_TOOLS    ?= ls cat cp mv rm mkdir rmdir ln touch chmod chown pwd echo printf head tail wc sort uniq cut tr tee env     date sleep true false test [ expr seq basename dirname du df stat id whoami uname hostname readlink realpath     mktemp md5sum sha1sum sha256sum sha512sum base64 od nl tac paste join comm fold fmt split shuf yes tty stty nproc     timeout nohup install dd sync truncate printenv numfmt xargs find grep egrep fgrep sed awk diff cmp patch tar gzip     gunzip zcat bzip2 xz unzip zip ps pgrep pkill top free uptime kill watch which tree jq curl wget make nano file     clear tput reset rg sh dash mkfifo mknod setsid nice sha224sum cksum sum rev column pr expand unexpand tsort ptx \
+    csplit uniq link unlink pathchk logname groups users who dircolors vdir dir factor pinky hostid arch b2sum \
+    locale getconf ldd strings
+HOST_TOOL_PATHS := $(if $(HOST_TOOLS),$(shell for t in $(HOST_TOOLS); do for d in /usr/bin /bin; do test -x "$$d/$$t" && echo "$$d/$$t" && break; done; done))
+HOST_MAGIC    := $(if $(filter %/file,$(HOST_TOOL_PATHS)),$(wildcard /usr/share/misc/magic.mgc))
 HOST_GIT      := $(if $(CLAUDE_CODE),$(wildcard /usr/bin/git))
 GIT_TREES     := $(if $(HOST_GIT),$(wildcard /usr/lib/git-core /usr/share/git-core))
 ROOT_TREES    ?=
@@ -159,12 +168,15 @@ endif
 endif
 ZONE_NAME     := $(or $(TIME_ZONE),$(patsubst /usr/share/zoneinfo/%,%,$(filter /usr/share/zoneinfo/%,$(ZONE_FILE))))
 ZONE_TREE     := $(wildcard /usr/share/zoneinfo)
-ROOT_ARGS     := $(foreach p,$(DYN_PROGS),--map $(BUILD)/user/$(p)=/usr/bin/$(p)) $(foreach m,$(ROOT_MAPS) $(CLAUDE_MAP),--map $(m)) \
-    $(foreach p,$(HOST_BASH) $(HOST_PYTHON) $(HOST_GIT) $(ROOT_PROGRAMS),--program $(p)) \
+# Tests to run inside ConjureOS go along, under /usr/share/conjure/tests.
+TEST_MAPS     := $(foreach f,$(wildcard tests/*),$(f)=/usr/share/conjure/tests/$(notdir $(f)))
+ROOT_ARGS     := $(foreach p,$(DYN_PROGS),--map $(BUILD)/user/$(p)=/usr/bin/$(p)) $(foreach m,$(ROOT_MAPS) $(CLAUDE_MAP) $(TEST_MAPS),--map $(m)) \
+    $(foreach p,$(HOST_BASH) $(HOST_PYTHON) $(HOST_GIT) $(HOST_TOOL_PATHS) $(ROOT_PROGRAMS),--program '$(p)') \
+    $(foreach f,$(HOST_MAGIC),--file $(f)) \
     $(if $(PYTHON_STDLIB),--tree $(PYTHON_STDLIB)) $(foreach t,$(GIT_TREES) $(ROOT_TREES),--tree $(t)) \
     $(foreach t,test idlelib tkinter turtledemo ensurepip pydoc_data,--exclude '$(PYTHON_STDLIB)/$(t)') \
     --exclude '*/config-3*' --exclude '*/_tkinter*' \
-    $(foreach t,v/vt100 l/linux x/xterm x/xterm-256color,--file /usr/share/terminfo/$(t) --file /lib/terminfo/$(t)) \
+    $(foreach t,v/vt100 v/vt220 l/linux x/xterm x/xterm-256color x/xterm-color d/dumb a/ansi s/screen s/screen-256color t/tmux t/tmux-256color,--file /usr/share/terminfo/$(t) --file /lib/terminfo/$(t)) \
     --file /usr/bin/pager $(if $(ZONE_FILE),--map $(ZONE_FILE)=/etc/localtime) \
     $(if $(ZONE_TREE),--tree $(ZONE_TREE) --exclude $(ZONE_TREE)/localtime) $(if $(ZONE_NAME),--text /etc/timezone=$(ZONE_NAME))
 ESP_SCRIPTS += $(ROOT_IMAGE)
@@ -233,7 +245,7 @@ $(BUILD)/root.args: FORCE
 	$(file >$@.new,$(ROOT_ARGS))
 	@cmp -s $@.new $@ || mv $@.new $@
 
-$(ROOT_IMAGE): tools/mkroot.py Makefile $(BUILD)/root.args $(addprefix $(BUILD)/user/,$(DYN_PROGS))
+$(ROOT_IMAGE): tools/mkroot.py Makefile $(BUILD)/root.args $(addprefix $(BUILD)/user/,$(DYN_PROGS)) $(foreach m,$(ROOT_MAPS) $(CLAUDE_MAP) $(TEST_MAPS),$(firstword $(subst =, ,$(m))))
 	@mkdir -p $(dir $@)
 	python3 tools/mkroot.py $@ $(ROOT_ARGS)
 

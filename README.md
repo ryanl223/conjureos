@@ -72,8 +72,8 @@ What works today:
   futex call that locks, condition variables and joins are built on.
   Programs using pthreads run, as does Python's `threading`.
 - Sockets for Linux programs: TCP and UDP over IPv4 (through the same lwIP
-  stack), loopback, and local socket pairs, with `epoll`, `eventfd` and
-  `timerfd` for event loops. Name lookups go through the C library's own
+  stack), loopback, and local sockets, in pairs or listening at a name,
+  with `epoll`, `eventfd` and `timerfd` for event loops. Name lookups go through the C library's own
   resolver, and TLS is the program's own: Python's `urllib` and Node's
   `https` and `fetch` make verified HTTPS requests.
 - Node.js 22 runs when added to the root filesystem image: its prompt,
@@ -81,21 +81,32 @@ What works today:
   clients.
 - Claude Code (a 400 MB program built on the Bun runtime) runs when added
   to the image: it signs in, holds a conversation and reads files, in
-  colour, and its settings and sign-in are kept across reboots. Its shell
-  tool needs `bash`, which the image now includes along with `git`; that
-  tool has not been tried again since.
-- `bash` 5.3 (scripts, job control, completion and history), `less`, and
-  with Claude Code `git`, come from the build machine if it has them.
+  colour, and its settings and sign-in are kept across reboots. Its
+  runtime starts and collects child processes here, and
+  [a test](tests/shelltool.js) that drives `bash` the way its shell tool
+  does (pipes, a process group for each command, time limits, killing the
+  whole tree) passes under Node. The tool itself has not been tried in a
+  signed-in session since `bash` was added.
+- The everyday commands are the build machine's own: `bash` 5.3, the core
+  utilities, `grep`, `sed`, `awk`, `find`, `diff`, `tar`, `ps`,
+  `top`, `curl`, `jq`, `make`, `nano` and the like, about a hundred and
+  fifty in all, and `git` with Claude Code. busybox fills in for any the
+  build machine lacks.
+- Job control: Ctrl-Z stops the job in front, `jobs`, `fg` and `bg` work,
+  and a background job that reads the terminal waits until it is brought
+  forward.
+- `/proc` has an entry for each process, so `ps`, `pgrep`, `pkill` and
+  `top` show what is running.
 - Dynamic linking: programs that use shared libraries are started through
   the real Linux dynamic linker, with the libraries coming from a root
   filesystem image made from the build machine's files. Files are mapped
   into memory a page at a time as they are used. The build machine's
   CPython 3.14 runs this way, standard library, `sqlite3`, `subprocess` and
   interactive prompt included.
-- A Linux shell: busybox's `sh` runs interactively, with pipelines,
-  redirection, scripts (including `#!` lines), background jobs, Ctrl-C,
-  command-line editing with history, and full-screen programs such as `vi`
-  and `less`. Around a hundred busybox commands are available by name.
+- Without any of those (`make HOST_TOOLS=` on a machine without bash),
+  busybox alone still gives an interactive shell with pipelines,
+  redirection, scripts, background jobs, and full-screen programs such as
+  `vi` and `less`.
 - A filesystem in memory, with the usual `/bin`, `/dev`, `/etc`, `/proc`
   and `/tmp`, shared by Linux programs and the Python prompt (`open()` works
   as in Python). The files from the boot volume appear under `/boot`.
@@ -112,13 +123,15 @@ Known gaps:
   drivers poll instead of using interrupts. The one interrupt in use is the
   timer that shares the CPU among Linux programs.
 - Linux compatibility is still partial. Only one CPU core is used, so
-  threads take turns rather than run in parallel. There is no IPv6, no
-  local sockets with names in the filesystem, and descriptors cannot be
-  passed over a socket. File
-  locks are granted without being enforced, and changes made through a
-  shared mapping of a file are not written back to it. Stopping a job with Ctrl-Z is not implemented, `ps` and `top`
-  show nothing because `/proc` has no entries for individual processes, and
-  a bad pointer passed to a system call ends the program instead of returning
+  threads take turns rather than run in parallel. There is no IPv6, local
+  sockets carry streams only, and descriptors cannot be passed over one.
+  There are no pseudo-terminals, so programs that give another program a
+  terminal of its own (`script`, `tmux`, `ssh` servers) do not work.
+  File locks are granted without being enforced, changes made through a
+  shared mapping of a file are not written back to it, `/proc` says
+  nothing of a process's threads, open files or memory map but its own,
+  watching files for changes (inotify) never reports any, and a bad
+  pointer passed to a system call ends the program instead of returning
   an error. When the program a console started exits, any others it left
   behind are ended too. There is one processor core in use, shared in turn
   by the Linux programs and the built-in Python, so a busy program on one
@@ -273,29 +286,48 @@ is passed along with your next message, so "fix it" is enough. The model
 
 ### Linux programs
 
-`conjure.exec(name, *arguments)` runs a statically linked Linux executable
-with the console as its terminal, and returns its exit status once it (and
-anything it started) has finished. The name is a path, or a command to look
-for in `/bin`. Ctrl-C interrupts whatever is running in the foreground.
+The shell on the third console is the place for these. The commands there
+are the build machine's own, copied into the root filesystem image with the
+libraries they need: `HOST_TOOLS` in the [Makefile](Makefile) lists the
+names looked for, and `make run HOST_TOOLS=` leaves them out, for a
+smaller image in which busybox does what it can. `/bin` is another name
+for `/usr/bin`.
+
+Two tests ride along in the image:
+
+```
+bash /usr/share/conjure/tests/tools.sh          # the commands, one line each
+node /usr/share/conjure/tests/shelltool.js      # bash driven as a coding agent drives it (needs Node, below)
+```
+
+`echo trace on > /dev/conjure` logs every system call programs make to the
+serial port, with the paths they name; `trace off` stops it.
+
+From the Python prompt, `conjure.exec(name, *arguments)` runs a Linux
+program with that console as its terminal, and returns its exit status once
+it (and anything it started) has finished. The name is a path, or a command
+to look for in `/usr/bin`. Ctrl-C interrupts whatever is running in the
+foreground.
 
 ```python
 >>> conjure.exec('hello', 'ask')
 >>> conjure.exec('ls', '-l', '/bin')
 >>> conjure.exec('sh', '-c', 'ls /bin | sort | head -3')
->>> conjure.exec('sh')
+>>> conjure.exec('bash')
 ```
 
 The last of these is an interactive shell:
 
 ```
-/ # cd /tmp
-/tmp # seq 1 100 | awk '{ s += $1 } END { print s }'
+bash-5.3# cd /tmp
+bash-5.3# seq 1 100 | awk '{ s += $1 } END { print s }'
 5050
-/tmp # vi notes.txt
-/tmp # sleep 30 &
-/tmp # jobs
-[1]+  Running                    sleep 30
-/tmp # exit
+bash-5.3# nano notes.txt
+bash-5.3# sleep 30 &
+[1] 7
+bash-5.3# jobs
+[1]+  Running                    sleep 30 &
+bash-5.3# exit
 ```
 
 The programs in [`user/`](user) are built by the host's compiler as ordinary
@@ -393,6 +425,7 @@ are there for anything lower-level.
 | `kernel/src/linux/` | Linux compatibility: processes, threads and the scheduler, the program loader, system calls, signals, futexes, the terminals and the consoles they belong to, the filesystem and what of it is kept on disk, event queues and sockets |
 | `kernel/src/game/` | Ember |
 | `user/` | Linux test programs |
+| `tests/` | Tests run inside ConjureOS: the everyday commands, and a shell driven as Claude Code drives one |
 | `apps/` | Programs of the system's own, run by CPython: the start screen |
 | `python/` | The MicroPython port: configuration, glue for the console, network and TLS, the `conjure` module, and the kernel's TCP and UDP endpoints (`ksock.c`, built with the network stack) |
 | `python/scripts/` | Python scripts that end up on the boot volume |

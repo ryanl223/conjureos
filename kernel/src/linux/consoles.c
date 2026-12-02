@@ -304,6 +304,10 @@ int64_t consoles_control(const char *text, uint64_t len) {
         status_at = 0;
     } else if (starts_with(text, n, "time-zone ")) {
         if (!set_zone(text + 10, n - 10)) return -22;
+    } else if (n == 8 && memcmp(text, "trace on", 8) == 0) {
+        linux_trace = true;
+    } else if (n == 9 && memcmp(text, "trace off", 9) == 0) {
+        linux_trace = false;
     } else if (starts_with(text, n, "utc-offset ")) {
         int sign = 1, value = 0;
         uint64_t i = 11;

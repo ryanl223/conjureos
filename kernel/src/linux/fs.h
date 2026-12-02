@@ -65,6 +65,7 @@ int64_t fs_getdents(uint64_t fd, uint64_t buf, uint64_t len);
 int64_t fs_access(int64_t dirfd, uint64_t path);
 int64_t fs_readlink(int64_t dirfd, uint64_t path, uint64_t buf, uint64_t len);
 int64_t fs_mkdir(int64_t dirfd, uint64_t path, uint32_t mode);
+int64_t fs_mknod(int64_t dirfd, uint64_t path, uint32_t mode);  // a plain file, a named pipe, or a socket's name
 int64_t fs_unlink(int64_t dirfd, uint64_t path, int flags);
 int64_t fs_rename(int64_t from_dirfd, uint64_t from, int64_t to_dirfd, uint64_t to);
 int64_t fs_symlink(uint64_t target, int64_t dirfd, uint64_t path);

@@ -28,6 +28,12 @@
 #define EPIPE   32
 #define ERANGE  34
 #define ENAMETOOLONG 36
+#define ENODATA 61
+#define ENOTSUP 95
+#define ENXIO 6
+#define EADDRINUSE 98
+#define ECONNREFUSED 111
+#define EISCONN 106
 #define ENOSYS  38
 #define ENOTEMPTY 39
 #define ELOOP   40

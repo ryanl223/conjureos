@@ -9,6 +9,7 @@
 #include "lib.h"
 #include "linux/errno.h"
 #include "linux/consoles.h"
+#include "rtc.h"
 #include "linux/fs.h"
 #include "linux/store.h"
 #include "mm.h"
@@ -531,6 +532,32 @@ bool process_alive(const process_t *p) {
     return p->state == PROC_RUNNABLE || p->state == PROC_BLOCKED;
 }
 
+// ---- stopping and continuing ----
+
+bool process_stopped(const process_t *p) {
+    const process_t *leader = process_find(p->tgid);
+    return leader && leader->stopped;
+}
+
+// A stopped process keeps everything but its turns at the processor. Its
+// parent hears of it, as it does when the process goes on again.
+void process_stop(process_t *p, int sig) {
+    process_t *leader = process_find(p->tgid);
+    if (!leader || leader->stopped) return;
+    leader->stopped = true;
+    leader->stop_signal = sig;
+    leader->stop_reported = leader->continued = false;
+    signal_send(process_find(leader->ppid), 17);  // SIGCHLD
+}
+
+void process_continue(process_t *p, bool tell) {
+    process_t *leader = process_find(p->tgid);
+    if (!leader || !leader->stopped) return;
+    leader->stopped = false;
+    leader->continued = tell;
+    if (tell) signal_send(process_find(leader->ppid), 17);
+}
+
 static int live_threads(int tgid) {
     int count = 0;
     for (process_t *p = processes; p; p = p->next)
@@ -541,6 +568,7 @@ static int live_threads(int tgid) {
 static process_t *process_new(void) {
     process_t *p = kzalloc(sizeof *p);
     p->pid = next_pid++;
+    p->started_us = time_us();
     process_t **tail = &processes;
     while (*tail) tail = &(*tail)->next;
     *tail = p;
@@ -554,6 +582,7 @@ static void process_free(process_t *p) {
             break;
         }
     if (last_run == p) last_run = NULL;
+    if (p->pid == p->tgid) proc_remove(p->pid);
     kfree(p);
 }
 
@@ -711,6 +740,19 @@ void process_poll(void) {
 static void set_exe(process_t *p, const char *path) {
     memset(p->exe, 0, sizeof p->exe);
     for (size_t i = 0; i < sizeof p->exe - 1 && path[i]; i++) p->exe[i] = path[i];
+    if (p->pid == p->tgid) proc_set_exe(p->pid, p->exe);
+}
+
+// Keeps the arguments a program was started with, for /proc/PID/cmdline.
+static void set_cmdline(process_t *p, int argc, char *const argv[]) {
+    size_t n = 0;
+    for (int i = 0; i < argc; i++) {
+        size_t len = strlen(argv[i]) + 1;
+        if (n + len > sizeof p->cmdline) break;
+        memcpy(p->cmdline + n, argv[i], len);
+        n += len;
+    }
+    p->cmdline_len = (uint16_t)n;
 }
 
 void process_sleep(uint64_t until) {
@@ -741,14 +783,20 @@ int64_t process_clone(struct user_regs *r, uint64_t flags, uint64_t stack, uint6
     if (!(flags & CLONE_THREAD)) {
         child->tgid = pid;
         child->ppid = parent->tgid;
+        proc_add(pid);
+        proc_set_exe(pid, child->exe);
     }
+    child->stopped = child->stop_reported = child->continued = false;
+    child->cpu_us = 0;
+    child->started_us = time_us();
     child->state = PROC_RUNNABLE;
     child->watched = false;
     child->pending = 0;
     child->vfork_done = child->restarting = child->in_sigsuspend = false;
     child->timeout_at = 0;
     child->clear_child_tid = 0;
-    if (!(flags & CLONE_THREAD)) child->alarm_at = child->alarm_every = 0;  // timers are not inherited
+    child->alarm_at = child->alarm_every = 0;  // timers are not inherited, and belong to a process's first thread
+    memset(child->timers, 0, sizeof child->timers);
     child->regs = *r;
     child->regs.rax = 0;  // the new one sees the call return 0
     if (stack) child->regs.rsp = stack;
@@ -925,6 +973,8 @@ int64_t process_exec(struct user_regs *r, uint64_t path, uint64_t argv_ptr, uint
             memset(current->name, 0, sizeof current->name);
             for (size_t i = 0; i < sizeof current->name - 1 && base[i]; i++) current->name[i] = base[i];
             set_exe(current, real_path);
+            set_cmdline(current, argc, argv);
+            memset(current->timers, 0, sizeof current->timers);  // (timers do not outlast the program that made them)
             vfs_set_link("/proc/self/exe", real_path);
             exe_tgid = current->tgid;
             fs_files_exec(current);
@@ -951,17 +1001,30 @@ int64_t process_wait(int64_t pid, uint64_t status, int options) {
         if (pid == 0 && p->pgid != current->pgid) continue;
         if (pid < -1 && p->pgid != -pid) continue;
         any = true;
-        if (p->state != PROC_ZOMBIE) continue;
-        if (status) {
-            if (!process_range_ok(current, status, 4, true)) return -EFAULT;
-            *(int *)status = p->exit_status;
+        if (status && !process_range_ok(current, status, 4, true)) return -EFAULT;
+        if (p->state != PROC_ZOMBIE) {
+            // A child that has stopped, or gone on again, is news to a
+            // caller that asked for such (WUNTRACED, WCONTINUED).
+            if ((options & 2) && p->stopped && !p->stop_reported) {
+                p->stop_reported = true;
+                if (status) *(int *)status = 0x7f | p->stop_signal << 8;
+                return p->pid;
+            }
+            if ((options & 8) && p->continued) {
+                p->continued = false;
+                if (status) *(int *)status = 0xffff;
+                return p->pid;
+            }
+            continue;
         }
+        if (status) *(int *)status = p->exit_status;
         int reaped = p->pid;
         process_free(p);
         return reaped;
     }
     if (!any) return -ECHILD;
     if (options & 1) return 0;  // WNOHANG
+    current->wait_options = options;
     process_block(WAIT_CHILD);
     return -ERESTARTSYS;
 }
@@ -977,12 +1040,101 @@ uint64_t process_set_alarm(uint64_t first_us, uint64_t every_us, uint64_t *was_e
     return left;
 }
 
+// ---- timers made with timer_create ----
+
+static struct process_timer *timer_of(int id) {
+    process_t *leader = process_find(current->tgid);
+    if (id < 0 || id >= (int)(sizeof leader->timers / sizeof leader->timers[0]) || !leader->timers[id].used) return NULL;
+    return &leader->timers[id];
+}
+
+// How far the clock a timer runs on is ahead of the one that starts at
+// boot: a time given "absolutely" is on the timer's clock.
+static int64_t clock_ahead_us(int clock) {
+    return clock == 0 || clock == 8 ? (int64_t)rtc_now_us() - (int64_t)time_us() : 0;  // CLOCK_REALTIME and its alarm twin
+}
+
+int64_t process_timer_create(int clock, uint64_t event, uint64_t id_out) {
+    // A sigevent: a value (8 bytes), the signal, how to notify, and for
+    // notifying one thread, which.
+    enum { SIGEV_SIGNAL, SIGEV_NONE, SIGEV_THREAD, SIGEV_THREAD_ID = 4 };
+    int signo = 14, notify = SIGEV_SIGNAL, tid = 0;  // by default: SIGALRM to the process
+    if (event) {
+        if (!process_range_ok(current, event, 24, false)) return -EFAULT;
+        signo = ((const int *)event)[2], notify = ((const int *)event)[3], tid = ((const int *)event)[4];
+    }
+    if (!process_range_ok(current, id_out, 4, true)) return -EFAULT;
+    if (notify != SIGEV_SIGNAL && notify != SIGEV_NONE && notify != SIGEV_THREAD_ID) return -EINVAL;
+    if (notify != SIGEV_NONE && (signo < 1 || signo > 64)) return -EINVAL;
+    process_t *leader = process_find(current->tgid);
+    for (int id = 0; id < (int)(sizeof leader->timers / sizeof leader->timers[0]); id++) {
+        struct process_timer *timer = &leader->timers[id];
+        if (timer->used) continue;
+        *timer = (struct process_timer){.used = true, .signo = notify == SIGEV_NONE ? 0 : signo, .tid = notify == SIGEV_THREAD_ID ? tid : 0, .clock = clock};
+        *(int *)id_out = id;
+        return 0;
+    }
+    return -EAGAIN;
+}
+
+// An itimerspec is the interval and then the time to the first expiry,
+// each as seconds and nanoseconds.
+static void timer_report(const struct process_timer *timer, uint64_t value) {
+    uint64_t now = time_us(), left = timer->at > now ? timer->at - now : timer->at ? 1 : 0;
+    int64_t *v = (int64_t *)value;
+    v[0] = (int64_t)(timer->every / 1000000), v[1] = (int64_t)(timer->every % 1000000 * 1000);
+    v[2] = (int64_t)(left / 1000000), v[3] = (int64_t)(left % 1000000 * 1000);
+}
+
+int64_t process_timer_gettime(int id, uint64_t value) {
+    struct process_timer *timer = timer_of(id);
+    if (!timer) return -EINVAL;
+    if (!process_range_ok(current, value, 32, true)) return -EFAULT;
+    timer_report(timer, value);
+    return 0;
+}
+
+int64_t process_timer_settime(int id, int flags, uint64_t new_value, uint64_t old_value) {
+    struct process_timer *timer = timer_of(id);
+    if (!timer) return -EINVAL;
+    if (!process_range_ok(current, new_value, 32, false) || (old_value && !process_range_ok(current, old_value, 32, true))) return -EFAULT;
+    const int64_t *v = (const int64_t *)new_value;
+    int64_t every = v[0] * 1000000 + v[1] / 1000, first = v[2] * 1000000 + (v[3] + 999) / 1000;
+    if (old_value) timer_report(timer, old_value);
+    if (first <= 0 && !(v[2] || v[3])) {
+        timer->at = timer->every = 0;  // all zero: the timer is stopped
+        return 0;
+    }
+    int64_t now = (int64_t)time_us(), at = (flags & 1) ? first - clock_ahead_us(timer->clock) : now + first;  // 1: TIMER_ABSTIME
+    timer->at = at > now ? (uint64_t)at : (uint64_t)now;
+    if (!timer->at) timer->at = 1;
+    timer->every = every > 0 ? (uint64_t)every : 0;
+    return 0;
+}
+
+int64_t process_timer_delete(int id) {
+    struct process_timer *timer = timer_of(id);
+    if (!timer) return -EINVAL;
+    timer->used = false;
+    timer->at = 0;
+    return 0;
+}
+
 static void check_alarms(void) {
     uint64_t now = time_us();
     for (process_t *p = processes; p; p = p->next) {
-        if (!p->alarm_at || now < p->alarm_at || p->pid != p->tgid) continue;
-        p->alarm_at = p->alarm_every ? now + p->alarm_every : 0;
-        signal_send(p, 14);  // SIGALRM
+        if (p->pid != p->tgid || p->state == PROC_ZOMBIE) continue;
+        if (p->alarm_at && now >= p->alarm_at) {
+            p->alarm_at = p->alarm_every ? now + p->alarm_every : 0;
+            signal_send(p, 14);  // SIGALRM
+        }
+        for (unsigned i = 0; i < sizeof p->timers / sizeof p->timers[0]; i++) {
+            struct process_timer *timer = &p->timers[i];
+            if (!timer->used || !timer->at || now < timer->at) continue;
+            timer->at = timer->every ? now + timer->every : 0;
+            process_t *thread = timer->tid ? process_find(timer->tid) : NULL;
+            if (timer->signo) signal_send(thread && thread->tgid == p->tgid ? thread : p, timer->signo);
+        }
     }
 }
 
@@ -994,11 +1146,21 @@ static bool has_children(const process_t *p, bool zombie_only) {
     return false;
 }
 
+// Has a child news of the kind a waiting parent asked for, besides ending?
+static bool child_news(const process_t *p) {
+    for (process_t *q = processes; q; q = q->next) {
+        if (q->ppid != p->tgid || q->pid != q->tgid) continue;
+        if ((p->wait_options & 2) && q->stopped && !q->stop_reported) return true;
+        if ((p->wait_options & 8) && q->continued) return true;
+    }
+    return false;
+}
+
 // Has whatever a blocked thread was waiting for happened?
 static bool wait_over(process_t *p) {
     if (signal_deliverable(p)) return true;
     switch (p->wait) {
-    case WAIT_CHILD: return has_children(p, true) || !has_children(p, false);
+    case WAIT_CHILD: return has_children(p, true) || !has_children(p, false) || child_news(p);
     case WAIT_TTY: return tty_readable(p->console);
     case WAIT_SLEEP: return time_us() >= p->sleep_until;
     case WAIT_VFORK: {
@@ -1018,15 +1180,20 @@ static bool wait_over(process_t *p) {
 }
 
 static bool wants_cpu(process_t *p) {
-    return p->state == PROC_RUNNABLE || (p->state == PROC_BLOCKED && wait_over(p));
+    if (p->state != PROC_RUNNABLE && p->state != PROC_BLOCKED) return false;
+    if (process_stopped(p)) return false;
+    return p->state == PROC_RUNNABLE || wait_over(p);
 }
 
 // Round robin: the next thread after the one that ran last.
+static bool picked_from_waiting;  // the thread pick() last returned was blocked until then
+
 static process_t *pick(void) {
     process_t *start = last_run && last_run->next ? last_run->next : processes;
     process_t *p = start;
     do {
         if (wants_cpu(p)) {
+            picked_from_waiting = p->state == PROC_BLOCKED;
             p->state = PROC_RUNNABLE;
             return p;
         }
@@ -1077,9 +1244,15 @@ bool linux_step(void) {
             wrmsr(MSR_FS_BASE, p->fs_base);
             __asm__ volatile("fxrstor %0" : : "m"(p->fpu));
             in_user = true;
+            uint64_t began = time_us();
             user_enter(&p->regs);
+            p->cpu_us += time_us() - began;
             in_user = false;
             __asm__ volatile("fxsave %0" : "=m"(p->fpu));
+        } else if (picked_from_waiting && process_alive(p) && process_stopped(p)) {
+            // Stopped by the signal that woke it: whatever it was waiting
+            // for, it is still waiting for when it is continued.
+            p->state = PROC_BLOCKED;
         }
         current = NULL;
         last_run = p;
@@ -1135,7 +1308,9 @@ int linux_spawn(int console, int argc, const char *const argv[], const char *dir
     p->watched = true;
     const char *base = strrchr(argv[0], '/') ? strrchr(argv[0], '/') + 1 : argv[0];
     for (size_t i = 0; i < sizeof p->name - 1 && base[i]; i++) p->name[i] = base[i];
+    proc_add(p->pid);
     set_exe(p, real_path);
+    set_cmdline(p, argc, args);
     // A clean floating-point state for it, without losing the caller's.
     static uint8_t caller_fpu[512] __attribute__((aligned(16)));
     uint32_t mxcsr = 0x1f80;

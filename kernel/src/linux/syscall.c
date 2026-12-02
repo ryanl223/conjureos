@@ -44,7 +44,7 @@ enum {
     SYS_sysinfo = 99, SYS_times = 100, SYS_setuid = 105, SYS_setgid = 106, SYS_setreuid = 113,
     SYS_setregid = 114, SYS_getgroups = 115, SYS_setgroups = 116, SYS_setresuid = 117, SYS_getresuid = 118,
     SYS_setresgid = 119, SYS_getresgid = 120, SYS_getsid = 124, SYS_rt_sigpending = 127,
-    SYS_rt_sigsuspend = 130, SYS_getpriority = 140, SYS_setpriority = 141, SYS_tkill = 200, SYS_futex = 202,
+    SYS_rt_sigtimedwait = 128, SYS_rt_sigsuspend = 130, SYS_getpriority = 140, SYS_setpriority = 141, SYS_tkill = 200, SYS_futex = 202,
     SYS_sched_getaffinity = 204, SYS_clock_nanosleep = 230, SYS_tgkill = 234, SYS_pselect6 = 270,
     SYS_ppoll = 271, SYS_pipe2 = 293, SYS_clone3 = 435, SYS_mremap = 25, SYS_flock = 73, SYS_setfsuid = 122,
     SYS_setfsgid = 123, SYS_fallocate = 285, SYS_epoll_create = 213, SYS_clock_getres = 229, SYS_epoll_wait = 232,
@@ -52,7 +52,11 @@ enum {
     SYS_timerfd_settime = 286, SYS_timerfd_gettime = 287, SYS_eventfd2 = 290, SYS_epoll_create1 = 291,
     SYS_close_range = 436, SYS_epoll_pwait2 = 441, SYS_capget = 125, SYS_membarrier = 324, SYS_mlock = 149,
     SYS_inotify_init = 253, SYS_inotify_add_watch = 254, SYS_inotify_rm_watch = 255, SYS_inotify_init1 = 294,
+    SYS_pidfd_open = 434, SYS_mknod = 133, SYS_mknodat = 259,
     SYS_getitimer = 36, SYS_alarm = 37, SYS_setitimer = 38,
+    SYS_timer_create = 222, SYS_timer_settime = 223, SYS_timer_gettime = 224, SYS_timer_getoverrun = 225, SYS_timer_delete = 226,
+    SYS_splice = 275, SYS_tee = 276, SYS_vmsplice = 278,
+    SYS_landlock_create_ruleset = 444, SYS_landlock_add_rule = 445, SYS_landlock_restrict_self = 446,
     SYS_sync = 162, SYS_syncfs = 306,
     SYS_fadvise64 = 221, SYS_copy_file_range = 326,
     SYS_preadv = 295, SYS_pwritev = 296, SYS_preadv2 = 327, SYS_pwritev2 = 328,
@@ -60,6 +64,10 @@ enum {
     SYS_recvmsg = 47, SYS_shutdown = 48, SYS_bind = 49, SYS_listen = 50, SYS_getsockname = 51, SYS_getpeername = 52,
     SYS_socketpair = 53, SYS_setsockopt = 54, SYS_getsockopt = 55, SYS_accept4 = 288, SYS_recvmmsg = 299,
     SYS_sendmmsg = 307,
+    SYS_setxattr = 188, SYS_lsetxattr = 189, SYS_fsetxattr = 190, SYS_getxattr = 191, SYS_lgetxattr = 192, SYS_fgetxattr = 193,
+    SYS_listxattr = 194, SYS_llistxattr = 195, SYS_flistxattr = 196, SYS_removexattr = 197, SYS_lremovexattr = 198, SYS_fremovexattr = 199,
+    SYS_sched_setparam = 142, SYS_sched_getparam = 143, SYS_sched_setscheduler = 144, SYS_sched_getscheduler = 145,
+    SYS_sched_get_priority_max = 146, SYS_sched_get_priority_min = 147,
     SYS_munlock = 150, SYS_sched_setaffinity = 203, SYS_setrlimit = 160, SYS_getrlimit = 97, SYS_io_uring_setup = 425,
 };
 
@@ -173,6 +181,22 @@ static void trace(const struct user_regs *r, uint64_t number, int64_t ret) {
     for (int i = 0; i < n && line[i]; i++) serial_putc(line[i]);
 }
 
+// For the calls that take a path, the trace says which, in front.
+static void trace_path(const struct user_regs *r, uint64_t number) {
+    static const struct { uint16_t number; uint8_t argument; } with_path[] = {
+        {2, 0}, {4, 0}, {6, 0}, {21, 0}, {59, 0}, {80, 0}, {83, 0}, {87, 0}, {89, 0},
+        {257, 1}, {262, 1}, {263, 1}, {267, 1}, {269, 1}, {332, 1}, {439, 1},
+    };
+    for (unsigned i = 0; i < sizeof with_path / sizeof with_path[0]; i++) {
+        if (with_path[i].number != number) continue;
+        const char *path = (const char *)(with_path[i].argument ? r->rsi : r->rdi);
+        serial_putc('"');
+        for (int k = 0; k < 100 && process_range_ok(current, (uint64_t)path + (uint64_t)k, 1, false) && path[k]; k++) serial_putc(path[k]);
+        serial_putc('"');
+        serial_putc(' ');
+    }
+}
+
 void syscall_dispatch(struct user_regs *r) {
     // Drivers are polled, so a busy program has to give them a turn here.
     static uint64_t next_poll;
@@ -232,6 +256,8 @@ void syscall_dispatch(struct user_regs *r) {
     case SYS_readlinkat: ret = fs_readlink((int)a, b, c, d); break;
     case SYS_mkdir: ret = fs_mkdir(AT_FDCWD, a, (uint32_t)b); break;
     case SYS_mkdirat: ret = fs_mkdir((int)a, b, (uint32_t)c); break;
+    case SYS_mknod: ret = fs_mknod(AT_FDCWD, a, (uint32_t)b); break;
+    case SYS_mknodat: ret = fs_mknod((int)a, b, (uint32_t)c); break;
     case SYS_unlink: ret = fs_unlink(AT_FDCWD, a, 0); break;
     case SYS_rmdir: ret = fs_unlink(AT_FDCWD, a, AT_REMOVEDIR); break;
     case SYS_unlinkat: ret = fs_unlink((int)a, b, (int)c); break;
@@ -294,6 +320,7 @@ void syscall_dispatch(struct user_regs *r) {
         break;
     case SYS_clone3: ret = -ENOSYS; break;  // the C library falls back to clone
     case SYS_io_uring_setup: ret = -ENOSYS; break;  // event loops fall back to epoll
+    case SYS_pidfd_open: ret = -ENOSYS; break;      // watching a child through a descriptor; they fall back to waiting for it
     case SYS_execve: ret = process_exec(r, a, b, c); break;
     case SYS_wait4:
         if (d && user_ok(d, 144)) memset((void *)d, 0, 144);  // resource usage: none recorded
@@ -389,12 +416,25 @@ void syscall_dispatch(struct user_regs *r) {
     case SYS_rt_sigprocmask: ret = signal_mask((int)a, b, c); break;
     case SYS_rt_sigpending: ret = signal_pending(a); break;
     case SYS_rt_sigsuspend: ret = signal_suspend(a); break;
+    case SYS_rt_sigtimedwait:
+        if (c && !user_ok(c, 16)) { ret = -EFAULT; break; }
+        ret = signal_timedwait(a, b, c ? user_time(c, 1000, 1) : -1);
+        break;
     case SYS_rt_sigreturn: ret = signal_return(r); break;
     case SYS_kill: ret = signal_kill((int64_t)(int)a, (int)b); break;
     case SYS_tkill: ret = signal_kill_thread((int)a, (int)b); break;
     case SYS_tgkill: ret = signal_kill_thread((int)b, (int)c); break;
     // The timer that sends SIGALRM. Of the three kinds only the real-time
     // one (0) runs; the two that count CPU time are accepted and never fire.
+    case SYS_timer_create: ret = process_timer_create((int)a, b, c); break;
+    case SYS_timer_settime: ret = process_timer_settime((int)a, (int)b, c, d); break;
+    case SYS_timer_gettime: ret = process_timer_gettime((int)a, b); break;
+    case SYS_timer_getoverrun: ret = 0; break;
+    case SYS_timer_delete: ret = process_timer_delete((int)a); break;
+    case SYS_splice: case SYS_tee: case SYS_vmsplice: ret = -EINVAL; break;  // "not for this kind of file": programs fall back to read and write
+    case SYS_landlock_create_ruleset: case SYS_landlock_add_rule: case SYS_landlock_restrict_self:
+        ret = -ENOSYS;  // a program fencing itself in; they carry on without
+        break;
     case SYS_alarm: ret = (int64_t)((process_set_alarm(a * 1000000, 0, NULL) + 999999) / 1000000); break;
     case SYS_setitimer: case SYS_getitimer: {
         bool setting = r->rax == SYS_setitimer;
@@ -482,6 +522,23 @@ void syscall_dispatch(struct user_regs *r) {
     case SYS_futex:
         ret = futex_call(a, (int)b, (uint32_t)c, d, e, (uint32_t)f);
         if (ret == -ENOSYS) unimplemented(r);
+        break;
+    // Files have no extended attributes: none to list, none to read, and
+    // nowhere to put one.
+    case SYS_listxattr: case SYS_llistxattr: case SYS_flistxattr: ret = 0; break;
+    case SYS_getxattr: case SYS_lgetxattr: case SYS_fgetxattr: case SYS_removexattr: case SYS_lremovexattr: case SYS_fremovexattr:
+        ret = -ENODATA;
+        break;
+    case SYS_setxattr: case SYS_lsetxattr: case SYS_fsetxattr: ret = -ENOTSUP; break;
+    // Everything is scheduled the ordinary way, with no priorities.
+    case SYS_sched_getscheduler: case SYS_sched_setscheduler: case SYS_sched_setparam:
+    case SYS_sched_get_priority_max: case SYS_sched_get_priority_min:
+        ret = 0;
+        break;
+    case SYS_sched_getparam:
+        if (!user_ok(b, 4)) { ret = -EFAULT; break; }
+        *(int *)b = 0;
+        ret = 0;
         break;
     case SYS_sched_getaffinity:
         if (b < 8 || !user_ok(c, b)) { ret = -EINVAL; break; }
@@ -575,7 +632,10 @@ void syscall_dispatch(struct user_regs *r) {
     }
 
     // Reading the clock is left out of the trace: programs do it constantly.
-    if (linux_trace && ret != -ERESTARTSYS && number != SYS_clock_gettime && number != SYS_gettimeofday) trace(r, number, ret);
+    if (linux_trace && ret != -ERESTARTSYS && number != SYS_clock_gettime && number != SYS_gettimeofday) {
+        trace_path(r, number);
+        trace(r, number, ret);
+    }
     if (ret == -ERESTARTSYS) {
         // The call has to wait. The process is put aside with its registers
         // set to make the same call again when whatever it waits for happens.

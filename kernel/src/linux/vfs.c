@@ -446,12 +446,16 @@ void vfs_init(void) {
     root->nlink = 2;
     root->parent = root;
 
-    static const char *const dirs[] = {"/bin/", "/dev/", "/etc/", "/home/", "/proc/self/fd/", "/root/", "/tmp/", "/usr/bin/", "/var/tmp/"};
+    static const char *const dirs[] = {"/dev/", "/etc/", "/home/", "/proc/self/fd/", "/root/", "/tmp/", "/usr/bin/", "/var/tmp/"};
     char leaf[256];
     for (unsigned i = 0; i < sizeof dirs / sizeof dirs[0]; i++) make_dirs(dirs[i], leaf);
+    // Programs are all in /usr/bin, and /bin is another name for it, as on
+    // the systems the programs come from.
+    inode_t *programs = vfs_find(vfs_find(root, "usr"), "bin");
+    vfs_symlink(root, "bin", "usr/bin");
 
     // Everything the bootloader loaded appears under its own path, and
-    // programs from /boot/bin are also in /bin, where they are looked for.
+    // programs from /boot/bin are also in /usr/bin, where they are looked for.
     for (unsigned i = 0; i < boot_file_count(); i++) {
         uint64_t size;
         const void *data = boot_file_data(i, &size);
@@ -462,7 +466,7 @@ void vfs_init(void) {
         }
         bool program = strncmp(path, "/boot/bin/", 10) == 0;
         inode_t *file = vfs_add_file(path, data, size, S_IFREG | (program ? 0755 : 0644), true);
-        if (file && program) vfs_link(vfs_find(root, "bin"), path + 10, file);
+        if (file && program) vfs_link(programs, path + 10, file);
     }
 
     add_device("/dev/null", DEV_NULL);
@@ -523,16 +527,10 @@ void vfs_init(void) {
             vfs_set_link("/usr/lib/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt");
     }
 
-    // bash, if the root filesystem image brought one, where scripts expect it.
-    {
-        inode_t *found;
-        if (vfs_lookup(root, "/usr/bin/bash", true, &found) == 0 && vfs_lookup(root, "/bin/bash", false, &found) != 0)
-            vfs_set_link("/bin/bash", "/usr/bin/bash");
-    }
-
     // busybox is many commands in one program, chosen by the name it is run
-    // under; give each its name.
-    if (vfs_find(vfs_find(root, "bin"), "busybox")) {
+    // under. It stands in for each command the root filesystem image did
+    // not bring.
+    if (vfs_find(programs, "busybox")) {
         static const char *const applets[] = {
             "sh", "ash", "ls", "cat", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "touch", "echo", "printf", "pwd",
             "head", "tail", "wc", "sort", "uniq", "grep", "sed", "awk", "cut", "tr", "tee", "find", "xargs", "env",
@@ -545,11 +543,7 @@ void vfs_init(void) {
             "stty", "sync", "tac", "time", "timeout", "top", "tree", "truncate", "tty", "unzip", "usleep", "watch",
             "xxd", "zcat",
         };
-        for (unsigned i = 0; i < sizeof applets / sizeof applets[0]; i++) {
-            char path[32];
-            ksnprintf(path, sizeof path, "/bin/%s", applets[i]);
-            vfs_set_link(path, "busybox");
-        }
-        vfs_set_link("/usr/bin/env", "/bin/busybox");  // where scripts expect to find it
+        for (unsigned i = 0; i < sizeof applets / sizeof applets[0]; i++)
+            if (!vfs_find(programs, applets[i])) vfs_symlink(programs, applets[i], "busybox");
     }
 }

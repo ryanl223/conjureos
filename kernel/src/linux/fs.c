@@ -18,6 +18,9 @@
 #define SIGPIPE  13
 
 #define O_ACCMODE   3
+#define O_RDONLY    0
+#define O_WRONLY    1
+#define O_RDWR      2
 #define O_CREAT     0x40
 #define O_EXCL      0x80
 #define O_TRUNC     0x200
@@ -34,10 +37,26 @@
 // A pipe: bytes in transit from its writers to its readers.
 typedef struct pipe {
     uint8_t *data;
+    uint32_t size;         // how much it holds
     uint32_t head, len;
     int readers, writers;  // open ends of each kind
     uint32_t activity;     // goes up whenever something is put in, taken out or closed
+    // A pipe with a name in the filesystem (made by mkfifo): the file it
+    // is behind, while anyone has that open, and whether it has had a
+    // reader and a writer yet. Until both have turned up, the one that came
+    // first waits instead of finding the pipe finished.
+    inode_t *named;
+    bool had_reader, had_writer;
 } pipe_t;
+
+#define PIPE_MOST (1u << 20)  // the largest a program may make one
+
+static pipe_t *pipe_new(void) {
+    pipe_t *pipe = kzalloc(sizeof *pipe);
+    pipe->data = kmalloc(PIPE_SIZE);
+    pipe->size = PIPE_SIZE;
+    return pipe;
+}
 
 static char path_a[PATH_MAX], path_b[PATH_MAX];  // scratch; the kernel runs one call at a time
 
@@ -94,8 +113,10 @@ static void drop(open_file_t *f) {
     if (f->pipe) {
         if ((f->flags & O_ACCMODE) == 0) f->pipe->readers--;
         else f->pipe->writers--;
+        if ((f->flags & O_ACCMODE) == O_RDWR && f->pipe->named) f->pipe->readers--;  // opened by name for both
         f->pipe->activity++;
         if (!f->pipe->readers && !f->pipe->writers) {
+            if (f->pipe->named) f->pipe->named->fifo = NULL;  // the next to open the name starts afresh
             kfree(f->pipe->data);
             kfree(f->pipe);
         }
@@ -285,7 +306,34 @@ int64_t fs_open(int64_t dirfd, uint64_t path, int flags, uint32_t mode) {
     if (inode_is(inode, S_IFDIR) && writing) return -EISDIR;
     if ((flags & O_DIRECTORY) && !inode_is(inode, S_IFDIR)) return -ENOTDIR;
     if ((flags & O_TRUNC) && writing && inode_is(inode, S_IFREG)) vfs_truncate(inode, 0);
-    return open_inode(inode, flags, 0);
+    if (inode_is(inode, S_IFSOCK)) return -ENXIO;  // a socket's name is for connecting to, not opening
+    int64_t fd = open_inode(inode, flags, 0);
+    if (fd >= 0 && inode_is(inode, S_IFIFO)) {
+        // A named pipe: everyone who opens the name gets an end of the one
+        // pipe behind it.
+        pipe_t *pipe = inode->fifo;
+        if (!pipe) {
+            pipe = inode->fifo = pipe_new();
+            pipe->named = inode;
+        }
+        open_file_t *f = current->files->fds[fd];
+        f->pipe = pipe;
+        f->activity = &pipe->activity;
+        if ((flags & O_ACCMODE) != O_WRONLY) pipe->readers++, pipe->had_reader = true;
+        if ((flags & O_ACCMODE) != O_RDONLY) pipe->writers++, pipe->had_writer = true;
+        pipe->activity++;
+    }
+    return fd;
+}
+
+// mknod: only the kinds of file that need no device behind them.
+int64_t fs_mknod(int64_t dirfd, uint64_t path, uint32_t mode) {
+    inode_t *dir;
+    char name[256];
+    uint32_t type = mode & S_IFMT ? mode & S_IFMT : S_IFREG;
+    if (type != S_IFREG && type != S_IFIFO && type != S_IFSOCK) return -EPERM;
+    int err = resolve_parent(dirfd, path, path_a, &dir, name);
+    return err ? err : vfs_create(dir, name, type | (mode & 0777 & ~current->files->umask), NULL);
 }
 
 int64_t fs_close(uint64_t fd) {
@@ -300,8 +348,7 @@ int64_t fs_close(uint64_t fd) {
 
 int64_t fs_pipe(uint64_t out, int flags) {
     if (!user_ok(out, 8)) return -EFAULT;
-    pipe_t *pipe = kzalloc(sizeof *pipe);
-    pipe->data = kmalloc(PIPE_SIZE);
+    pipe_t *pipe = pipe_new();
     inode_t *inode = kzalloc(sizeof *inode);  // not in the tree: it exists while the pipe is open
     static uint64_t next_pipe = 1ULL << 40;  // each pipe is a different "file" to anyone comparing them
     inode->mode = S_IFIFO | 0600;
@@ -334,10 +381,12 @@ static int64_t wait_for_pipe(open_file_t *f, bool write) {
 
 static int64_t pipe_read(open_file_t *f, uint8_t *buf, uint64_t len) {
     pipe_t *pipe = f->pipe;
-    if (!pipe->len) return pipe->writers ? wait_for_pipe(f, false) : 0;  // empty and nobody left to write: end of file
+    // Empty and nobody left to write: end of file. (A named pipe no writer
+    // has opened yet is still to begin.)
+    if (!pipe->len) return pipe->writers || (pipe->named && !pipe->had_writer) ? wait_for_pipe(f, false) : 0;
     uint64_t n = len < pipe->len ? len : pipe->len;
-    for (uint64_t i = 0; i < n; i++) buf[i] = pipe->data[(pipe->head + i) % PIPE_SIZE];
-    pipe->head = (pipe->head + (uint32_t)n) % PIPE_SIZE;
+    for (uint64_t i = 0; i < n; i++) buf[i] = pipe->data[(pipe->head + i) % pipe->size];
+    pipe->head = (pipe->head + (uint32_t)n) % pipe->size;
     pipe->len -= (uint32_t)n;
     pipe->activity++;
     return (int64_t)n;
@@ -346,13 +395,14 @@ static int64_t pipe_read(open_file_t *f, uint8_t *buf, uint64_t len) {
 static int64_t pipe_write(open_file_t *f, const uint8_t *buf, uint64_t len) {
     pipe_t *pipe = f->pipe;
     if (!pipe->readers) {
+        if (pipe->named && !pipe->had_reader) return wait_for_pipe(f, true);  // its reader is still to come
         signal_send(current, SIGPIPE);
         return -EPIPE;
     }
-    if (pipe->len == PIPE_SIZE) return wait_for_pipe(f, true);
+    if (pipe->len == pipe->size) return wait_for_pipe(f, true);
     // Writes what fits now; the caller comes back with the rest.
-    uint64_t n = len < PIPE_SIZE - pipe->len ? len : PIPE_SIZE - pipe->len;
-    for (uint64_t i = 0; i < n; i++) pipe->data[(pipe->head + pipe->len + i) % PIPE_SIZE] = buf[i];
+    uint64_t n = len < pipe->size - pipe->len ? len : pipe->size - pipe->len;
+    for (uint64_t i = 0; i < n; i++) pipe->data[(pipe->head + pipe->len + i) % pipe->size] = buf[i];
     pipe->len += (uint32_t)n;
     pipe->activity++;
     return (int64_t)n;
@@ -368,8 +418,9 @@ int fs_poll_file(open_file_t *f) {
     enum { IN = 1, OUT = 4, ERR = 8, HUP = 16 };
     if (f->ops) return f->ops->poll(f);
     if (f->pipe) {
-        if ((f->flags & O_ACCMODE) == 0) return (f->pipe->len ? IN : 0) | (f->pipe->writers ? 0 : HUP);
-        return (f->pipe->len < PIPE_SIZE ? OUT : 0) | (f->pipe->readers ? 0 : ERR);
+        bool begun = !f->pipe->named || (f->pipe->had_reader && f->pipe->had_writer);
+        if ((f->flags & O_ACCMODE) == 0) return (f->pipe->len ? IN : 0) | (f->pipe->writers || !begun ? 0 : HUP);
+        return (f->pipe->len < f->pipe->size && (f->pipe->readers || begun) ? OUT : 0) | (f->pipe->readers || !begun ? 0 : ERR);
     }
     if (terminal_of(f->inode) >= 0) return (tty_readable(terminal_of(f->inode)) ? IN : 0) | OUT;
     return IN | OUT;
@@ -830,7 +881,21 @@ int64_t fs_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg) {
         return 0;
     case 6: case 7: case 37: case 38: return 0;         // F_SETLK, F_SETLKW and the "open file description" forms
     case 8: case 9: return 0;                           // F_SETOWN, F_GETOWN
-    case 1031: case 1032: return f->pipe ? PIPE_SIZE : -EBADF;  // F_SETPIPE_SZ, F_GETPIPE_SZ
+    case 1032: return f->pipe ? (int64_t)f->pipe->size : -EBADF;  // F_GETPIPE_SZ
+    case 1031: {                                        // F_SETPIPE_SZ: a size, rounded up to a power of two
+        pipe_t *pipe = f->pipe;
+        if (!pipe) return -EBADF;
+        uint32_t size = 4096;
+        while (size < arg && size < PIPE_MOST) size *= 2;
+        if (arg > PIPE_MOST) return -EPERM;
+        if (size < pipe->len) return -EBUSY;
+        uint8_t *data = kmalloc(size);
+        for (uint32_t i = 0; i < pipe->len; i++) data[i] = pipe->data[(pipe->head + i) % pipe->size];
+        kfree(pipe->data);
+        pipe->data = data, pipe->size = size, pipe->head = 0;
+        pipe->activity++;
+        return size;
+    }
     }
     return -EINVAL;
 }

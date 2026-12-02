@@ -91,6 +91,10 @@ typedef struct process {
     int exit_status;  // in the encoding wait() reports: exit code << 8, or the signal that killed it
     char name[64];
     char exe[512];    // what /proc/self/exe says while this process runs
+    char cmdline[512];     // its arguments, each ended by a zero byte, as far as they fit
+    uint16_t cmdline_len;
+    uint64_t cpu_us;       // how long this thread has had the processor
+    uint64_t started_us;   // when it began, on the clock that starts at boot
 
     int wait;
     int wait_pid;
@@ -113,7 +117,18 @@ typedef struct process {
     uint64_t saved_blocked;  // the mask to return to after sigsuspend
     bool in_sigsuspend;
     uint64_t clear_child_tid;
+    // On a process's leader: stopped by a signal until another continues
+    // it; which signal; whether its parent has been told of the stop; and
+    // whether it has gone on since, which the parent has not been told.
+    bool stopped, stop_reported, continued;
+    int stop_signal;
+    int wait_options;      // WAIT_CHILD: which kinds of news the wait is for
     uint64_t alarm_at, alarm_every;  // on a process's leader: when SIGALRM is next due, and how often after (0: not set)
+    struct process_timer {           // likewise: the timers it has made with timer_create
+        bool used;
+        int signo, tid, clock;       // what to send (0: nothing), to which thread (0: the process), and the clock it runs on
+        uint64_t at, every;          // in microseconds since boot; at is 0 while it is not set
+    } timers[8];
 } process_t;
 
 extern process_t *current;  // the thread whose system call or fault is being handled
@@ -154,6 +169,9 @@ process_t *process_find(int pid);
 _Noreturn void process_exit(int wait_status);          // the current process, all its threads
 _Noreturn void thread_exit(int status);                // the current thread only
 void process_end(process_t *p, int wait_status);       // the process p belongs to
+bool process_stopped(const process_t *p);              // the process it belongs to is stopped
+void process_stop(process_t *p, int sig);
+void process_continue(process_t *p, bool tell);        // tell: let its parent know it went on
 bool process_alive(const process_t *p);                // a thread that has not ended
 void process_block(int wait);                          // then return -ERESTARTSYS
 void process_sleep(uint64_t until);                    // the call completes; the process rests
@@ -169,6 +187,10 @@ int64_t process_exec(struct user_regs *r, uint64_t path, uint64_t argv, uint64_t
 int64_t process_wait(int64_t pid, uint64_t status, int options);
 // The timer that sends SIGALRM: when it should first go off and how often
 // after that, in microseconds (0 and 0 to cancel). Returns what was left.
+int64_t process_timer_create(int clock, uint64_t event, uint64_t id_out);
+int64_t process_timer_settime(int id, int flags, uint64_t new_value, uint64_t old_value);
+int64_t process_timer_gettime(int id, uint64_t value);
+int64_t process_timer_delete(int id);
 uint64_t process_set_alarm(uint64_t first_us, uint64_t every_us, uint64_t *was_every);
 bool process_range_ok(const process_t *p, uint64_t start, uint64_t len, bool write);
 
@@ -195,6 +217,8 @@ int64_t signal_action(int sig, uint64_t act, uint64_t old);
 int64_t signal_mask(int how, uint64_t set, uint64_t old);
 int64_t signal_pending(uint64_t out);
 int64_t signal_suspend(uint64_t mask);
+int64_t signal_timedwait(uint64_t set, uint64_t info, int64_t timeout_us);  // a negative time: for as long as it takes
+bool signal_would_stop(const process_t *p, int sig);   // would sending this stop it, rather than be ignored or handled?
 int64_t signal_return(struct user_regs *r);
 int64_t signal_kill(int64_t pid, int sig);
 int64_t signal_kill_thread(int tid, int sig);
@@ -232,8 +256,15 @@ uint32_t socket_gateway(void);
 const uint8_t *socket_hardware_address(void);  // six bytes, or NULL without a network card
 
 // Files whose contents are made up when they are opened (proc.c).
-enum { PROC_MAPS = 1, PROC_STATUS, PROC_STAT, PROC_MEMINFO, PROC_UPTIME, PROC_LOADAVG, PROC_CPU_STAT, PROC_RESOLV, PROC_STATM, PROC_CONJURE };
-inode_t *proc_snapshot(int which);
+enum { PROC_MAPS = 1, PROC_STATUS, PROC_STAT, PROC_MEMINFO, PROC_UPTIME, PROC_LOADAVG, PROC_CPU_STAT, PROC_RESOLV, PROC_STATM, PROC_CONJURE,
+       PROC_CMDLINE, PROC_COMM, PROC_ENVIRON };
+// The contents of one of those files at this moment. The number is the
+// file's "dev": which file in the low byte and, above it, the process it is
+// about (0: whoever is asking).
+inode_t *proc_snapshot(int dev);
+void proc_add(int pid);                         // /proc/PID for a new process
+void proc_remove(int pid);
+void proc_set_exe(int pid, const char *path);   // where /proc/PID/exe points
 
 // The terminals, one for each console (tty.c).
 void tty_reset(int console, int pgid);
@@ -243,6 +274,7 @@ int tty_take(int console);
 void tty_flush(int console);
 void tty_resized(void);
 bool tty_owned(int console);
+int tty_foreground(int console);  // the process group in front on it, or 0
 bool tty_readable(int console);
 bool tty_raw(int console);
 // A note for whoever is debugging: on the screen, unless a full-screen
